@@ -272,7 +272,7 @@ function collapseBlankRuns(s: string): string {
  *     since it's Mintlify-specific theming with no value to an LLM
  */
 function normalizeMdxBody(body: string): string {
-  const lines = applyVisibility(expandSnippets(expandImportedSnippets(body)))
+  const lines = applyVisibility(expandSnippets(body))
     .replace(/^\n+/, "")
     .replace(/\n+$/, "")
     .split(/\r?\n/);
@@ -336,33 +336,6 @@ function expandSnippets(body: string): string {
       },
     );
     if (!replaced) break;
-  }
-  return out;
-}
-
-/**
- * Inline MDX snippets imported as components, the way the Docs7 markdown
- * export does: `import AgentSetup from "/_snippets/agent-setup.mdx";` plus
- * `<AgentSetup product="Redis" />` becomes the snippet's body, with each
- * `{prop}` expression replaced by the attribute's string value. The import
- * lines inside the snippet are dropped. Only self-closing tags are handled.
- */
-function expandImportedSnippets(body: string): string {
-  let out = body;
-  const imports = [
-    ...body.matchAll(/^import\s+([A-Z][\w$]*)\s+from\s+["']\/_snippets\/([^"']+)["'];?[ \t]*\r?\n?/gm),
-  ];
-  for (const [line, name, file] of imports) {
-    const source = loadSnippet(file).replace(/^import\s.*$\r?\n?/gm, "").trim();
-    if (!source) continue;
-    out = out.replace(line, "");
-    out = out.replace(new RegExp(`<${name}\\b([^>]*?)\\/>`, "g"), (_match, attrs: string) => {
-      let content = source;
-      for (const [, key, double, single] of attrs.matchAll(/([A-Za-z_$][\w$]*)=(?:"([^"]*)"|'([^']*)')/g)) {
-        content = content.replace(new RegExp(`\\{\\s*${key}\\s*\\}`, "g"), () => double ?? single ?? "");
-      }
-      return content;
-    });
   }
   return out;
 }
