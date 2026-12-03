@@ -46,12 +46,17 @@ const FULL_TXT_SKIP = [
 ];
 
 /**
- * Preamble injected at the top of both llms.txt and llms-full.txt. Surfaces
- * agent tooling to AI agents reading the bundle. Inlined here (rather than
+ * Preamble injected at the top of both llms.txt and llms-full.txt. Points
+ * coding agents at the get-started playbook first, then surfaces the rest of
+ * the agent tooling. Inlined here (rather than
  * referencing a `_snippets/` file) so the text always lands in the generated
  * output.
  */
-const PREAMBLE = `<Tip>
+const PREAMBLE = `## Start here
+
+- [Set up Upstash in your agent](https://upstash.com/get-started.md): the agent playbook for installing the remote Upstash MCP server and the Upstash skills. From a terminal, run \`npx -y upstash@latest setup --<agent> --yes\` with the flag for your agent: \`--claude\`, \`--codex\`, \`--cursor\`, \`--gemini\`, \`--vscode\`, \`--copilot\` or \`--opencode\`.
+
+<Tip>
   Upstash also provides an MCP server (/docs/agent-resources/mcp) to manage and debug your Upstash resources directly from an agent, and an agent-friendly CLI (/docs/agent-resources/cli) for your terminal or CI/CD pipelines.
 </Tip>`;
 
@@ -267,7 +272,10 @@ function collapseBlankRuns(s: string): string {
  *     since it's Mintlify-specific theming with no value to an LLM
  */
 function normalizeMdxBody(body: string): string {
-  const lines = expandSnippets(body).replace(/^\n+/, "").replace(/\n+$/, "").split(/\r?\n/);
+  const lines = applyVisibility(expandSnippets(body))
+    .replace(/^\n+/, "")
+    .replace(/\n+$/, "")
+    .split(/\r?\n/);
   let inFence = false;
   const out: string[] = [];
   for (const raw of lines) {
@@ -330,6 +338,28 @@ function expandSnippets(body: string): string {
     if (!replaced) break;
   }
   return out;
+}
+
+/**
+ * Apply `<Visibility>` the way the Docs7 markdown export does:
+ * `<Visibility for="humans">` blocks are dropped, and the content of
+ * `<Visibility for="agents">` blocks is kept, dedented, without the wrapper.
+ */
+function applyVisibility(body: string): string {
+  return body.replace(
+    /([ \t]*)<Visibility\s+for=(["'])([^"']*)\2\s*>[ \t]*\r?\n?([\s\S]*?)[ \t]*<\/Visibility>[ \t]*(\r?\n)?/g,
+    (_match, indent: string, _quote: string, audience: string, content: string, newline: string | undefined) => {
+      if (audience === "humans") return "";
+      const lines = content.replace(/\s+$/, "").split("\n");
+      const width = Math.min(
+        ...lines.filter((l) => l.trim()).map((l) => /^[ \t]*/.exec(l)![0].length),
+      );
+      const dedented = Number.isFinite(width)
+        ? lines.map((l) => (l.trim() ? indent + l.slice(width) : "")).join("\n")
+        : content;
+      return dedented + (newline ?? "\n");
+    },
+  );
 }
 
 /**
