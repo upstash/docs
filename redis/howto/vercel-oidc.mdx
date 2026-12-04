@@ -1,0 +1,185 @@
+---
+title: "Vercel Marketplace: OIDC Tokens"
+sidebarTitle: "Vercel OIDC Tokens"
+---
+
+Redis databases created through the [Vercel Marketplace](https://vercel.com/marketplace/upstash) can use
+short-lived OIDC tokens instead of a long-lived REST token. Your Vercel deployment asks Vercel for a token
+when it needs one, and the token expires after 15 minutes. No secret is stored in your environment variables.
+
+<Note>
+  OIDC tokens are available for Upstash Redis. QStash, Vector and Search use long-lived tokens for now.
+</Note>
+
+## Credential types
+
+A Marketplace database has one of two credential types:
+
+| Credential type | Environment variables | Accepted by the database |
+| --- | --- | --- |
+| Long-lived secrets and OIDC tokens | `KV_REST_API_URL`, `KV_REST_API_TOKEN`, `KV_REST_API_READ_ONLY_TOKEN`, `KV_URL`, `REDIS_URL` | REST token and OIDC tokens |
+| OIDC tokens | `KV_REST_API_URL`, `KV_TCP_URL` | OIDC tokens only |
+
+With a custom prefix, the variables start with it, for example `CACHE_KV_REST_API_URL`.
+
+## Create a database that uses OIDC tokens
+
+Create the database from your project's **Storage** tab as usual. On the **Confirmation** step, pick the
+credential type under **Credential Types**:
+
+<Frame>
+  <img src="/img/vercel/oidc_credential_types.png" alt="Credential types on the Vercel confirmation step" width="520" />
+</Frame>
+
+After you connect the database to a project, only the URLs are added to its environment variables:
+
+<Frame>
+  <img src="/img/vercel/oidc_env_vars.png" alt="Environment variables of a database that uses OIDC tokens" />
+</Frame>
+
+## Use OIDC tokens with `@upstash/redis`
+
+Install `@vercel/integrations`, then pass a function as `token`. The client calls it before every request.
+`getIntegrationToken` caches the token and gets a new one before it expires.
+
+```bash
+npm install @upstash/redis @vercel/integrations
+```
+
+```ts
+import { Redis } from "@upstash/redis";
+import { getIntegrationToken } from "@vercel/integrations";
+
+const redis = new Redis({
+  url: process.env.KV_REST_API_URL,
+  token: () => getIntegrationToken("upstash-for-redis"),
+});
+
+await redis.set("foo", "bar");
+```
+
+`Redis.fromEnv()` needs a token in `KV_REST_API_TOKEN`, so use the constructor for databases that only accept
+OIDC tokens. Clients built on `@upstash/redis`, such as `@upstash/ratelimit`, work unchanged.
+
+### Choose the database
+
+`getIntegrationToken` takes the database to get a token for:
+
+| Value | Selects |
+| --- | --- |
+| `upstash-for-redis` | the database connected to the project without a prefix |
+| `upstash-for-redis/CACHE` | the database connected with the prefix `CACHE`. The prefix is case-sensitive and has no trailing `_`. |
+| `store_...` | the database with this Vercel resource ID |
+
+The database must be connected to the project in the environment the code runs in. Otherwise the call fails
+with `not_found`.
+
+### Read-only tokens
+
+Pass `role: "readonly"` to get a token that can only run read commands:
+
+```ts
+const readonly = new Redis({
+  url: process.env.KV_REST_API_URL,
+  token: () => getIntegrationToken("upstash-for-redis", { role: "readonly" }),
+});
+```
+
+## Use OIDC tokens with `upstash-redis` (Python)
+
+The Python client also accepts a function as `token`. The async client accepts an `async` function too.
+There is no Python version of `getIntegrationToken` yet, so the example below gets the token from
+Vercel's API. In a Python Vercel Function, the deployment's OIDC token comes in the `x-vercel-oidc-token`
+request header; it is not in the environment. Locally, `vercel env pull` writes it to `VERCEL_OIDC_TOKEN`.
+
+```python
+import os
+import time
+from urllib.parse import quote
+
+import httpx
+from upstash_redis import Redis
+
+_cache = {}
+
+
+def integration_token(resource: str, oidc_token: str) -> str:
+    token, expires_at = _cache.get(resource, (None, 0))
+    if time.time() < expires_at - 120:
+        return token
+    response = httpx.post(
+        f"https://api.vercel.com/v1/integrations/resources/{quote(resource, safe='')}/token",
+        headers={
+            "Authorization": f"Bearer {oidc_token}",
+            "Content-Type": "application/json",
+        },
+    )
+    response.raise_for_status()
+    token = response.json()["token"]
+    _cache[resource] = (token, time.time() + 15 * 60)
+    return token
+
+
+# Inside your request handler:
+oidc_token = request.headers.get("x-vercel-oidc-token") or os.environ["VERCEL_OIDC_TOKEN"]
+
+redis = Redis(
+    url=os.environ["KV_REST_API_URL"],
+    token=lambda: integration_token("upstash-for-redis", oidc_token),
+)
+```
+
+## TCP clients
+
+Use the token as the password, with the `default` user. The URL is in `KV_TCP_URL`. The database checks the
+token when the connection authenticates, so an open connection keeps working after the token expires. A
+new connection or a reconnect needs a fresh token. With `node-redis`, a credentials provider handles this:
+
+```ts
+import { createClient } from "redis";
+import { getIntegrationToken } from "@vercel/integrations";
+
+const client = createClient({
+  url: process.env.KV_TCP_URL,
+  credentialsProvider: {
+    type: "async-credentials-provider",
+    credentials: async () => ({
+      username: "default",
+      password: await getIntegrationToken("upstash-for-redis"),
+    }),
+  },
+});
+
+await client.connect();
+```
+
+## Local development
+
+`vercel env pull` writes `VERCEL_OIDC_TOKEN` to your `.env` file, and `getIntegrationToken` uses it. The token
+is valid for 12 hours; pull again when it expires. The database must be connected to the **Development**
+environment.
+
+## Switch an existing database to OIDC tokens
+
+1. Update your code to get tokens as shown above, and deploy it.
+2. In the database's **Settings** on Vercel, click **Rotate Secrets**.
+3. Choose **Change to OIDC tokens**. **Delay expiration of old secrets** sets how long the long-lived tokens keep working.
+
+<Frame>
+  <img src="/img/vercel/oidc_rotate_secrets.png" alt="Changing a database to OIDC tokens in the Rotate Secrets dialog" width="520" />
+</Frame>
+
+4. Confirm and click **Rotate Secrets**.
+
+When the old secrets expire, the long-lived tokens stop working and the token variables are removed from your
+projects. You can't switch a database back to long-lived secrets.
+
+## Errors
+
+| Error | Cause |
+| --- | --- |
+| `getIntegrationToken` fails with `not_found` | The database isn't connected to the project in this environment, or the prefix doesn't match exactly. |
+| `getIntegrationToken` fails with `invalid_role` | The role isn't `readwrite` or `readonly`. |
+| `WRONGPASS invalid or missing auth token` | The token expired, belongs to another database, or is missing. |
+| `NOPERM password authentication is disabled for this database, use a Vercel OIDC token` | A long-lived token was sent to a database that only accepts OIDC tokens. |
+| `NOPERM this user has no permissions to run the '...' command` | A read-only token was used for a write command. |
