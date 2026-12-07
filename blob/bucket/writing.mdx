@@ -46,6 +46,7 @@ Every option is optional.
 | Size | what the body carries | The exact length in bytes, for a stream whose size is not otherwise known. |
 | Allow overwrite | on | Off refuses the write if something is already at the path. The refusal is `already_exists`. Unlike Vercel Blob, the default overwrites, so `put` stays safe to retry. |
 | If unchanged | none | An etag. The write fails with `conflict` if the object changed since you read it. |
+| SHA-256 | none | The digest the body must have. Storage refuses a body that does not match with `checksum_mismatch` and stores nothing. TypeScript only. See [Checksums](#checksums). |
 | Multipart | the [multipart threshold](/blob/uploads/large-files#the-multipart-threshold) | Bodies over this size go up in parts. Set it on to always use parts, or off to never use them. See [Large bodies](#large-bodies). |
 
 Sizes are byte counts like `4096`, `'20mb'`, or `'32MiB'` ([Types](/blob/reference/types#size)). The content type grammar and wildcards are on [Constraints](/blob/uploads/constraints).
@@ -326,12 +327,12 @@ bucket.Put(ctx, "u/7/profile.json", next, &blob.PutOptions{
 
 Turning allow-overwrite off refuses the write if anything is already at the path, with `already_exists` carrying the etag and size of what is there. If-unchanged takes an etag you read and refuses with `conflict` if somebody else wrote first. Both are enforced by storage, so there is no race window.
 
-Both turn multipart off, so a conditional write of a large body goes up as one request. Combining either with multipart forced on is refused with `invalid_input`:
+Both turn multipart off, so a conditional write of a large body goes up as one request. Combining either with multipart forced on is refused with `invalid_input`, and so is a body over the single-PUT ceiling of about 5 GiB with `too_large`:
 
 <CodeGroup>
 ```ts TypeScript
 await bucket.put("big.bin", body, { allowOverwrite: false, multipart: true })
-// BlobError: Multipart: allowOverwrite: false and ifUnchanged are single-PUT only
+// BlobError: Multipart: allowOverwrite: false, ifUnchanged and sha256 are single-PUT only
 ```
 
 ```python Python
@@ -347,6 +348,24 @@ bucket.Put(ctx, "big.bin", body, &blob.PutOptions{
 // *blob.Error: Multipart: NoOverwrite and IfUnchanged are single-PUT only
 ```
 </CodeGroup>
+
+---
+
+## Checksums
+
+```ts TypeScript
+// The digest the uploader declared, such as one from a release manifest.
+await bucket.put("releases/v2.tar.gz", body, { sha256: manifest.sha256 })
+
+// A body that does not match is refused and nothing is stored:
+// BlobError: The body did not match its sha256 -- code 'checksum_mismatch', status 400
+```
+
+Pass the SHA-256 a body should have, as 64 hex characters in either case or as the 32 raw bytes (`ArrayBuffer` or `Uint8Array`). Storage hashes the bytes it receives and refuses the write with `checksum_mismatch` when they differ. Nothing is stored, and an object already at the path is left as it was. The SDK does not hash the body itself, so a stream still goes straight through. Any other value is refused with `invalid_input` before a request is made.
+
+A checksum covers the whole object, so like the conditional writes it is single-PUT only: the body goes up as one request whatever its size, up to about 5 GiB. Combining it with multipart forced on is refused with `invalid_input`. It works with every other option, including the conditional writes, which storage checks first.
+
+Only the TypeScript SDK takes a checksum.
 
 ---
 

@@ -42,6 +42,7 @@ Every option is optional. Behaviour and defaults are on [Writing](/blob/bucket/w
 | `size` | `number` | The exact length in bytes, for a stream whose size is not otherwise known. |
 | `allowOverwrite` | `boolean` | `false` refuses the write if something is already at the path. See [Conditional writes](/blob/bucket/writing#conditional-writes). |
 | `ifUnchanged` | `string` | An etag. The write fails with `conflict` if the object changed since you read it. |
+| `sha256` | `string \| ArrayBuffer \| Uint8Array` | The body's SHA-256, as 64 hex characters or the 32 bytes. A body that does not match is refused with `checksum_mismatch`. See [Checksums](/blob/bucket/writing#checksums). |
 | `multipart` | `boolean \| Size` | Where a body stops being one PUT. See [Large bodies](/blob/bucket/writing#large-bodies). |
 
 The result is a [`CompletedBlob`](#records):
@@ -98,7 +99,24 @@ await bucket.put("export.csv", stream, { maxSize: "10mb" })
 await bucket.put("export.csv", stream, { size: 5000 })
 ```
 
-A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/blob/bucket/writing#streams-and-unknown-lengths).
+A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/blob/bucket/writing#streams-and-unknown-lengths). One that ends short of `size`, or runs past it, throws `invalid_input` and nothing is stored.
+
+On Cloudflare Workers a request body goes straight through the same way, without being buffered. Pass the `Request` itself, or its body with the length it declared:
+
+```ts src/index.ts
+import { Bucket } from "@upstash/blob"
+
+export default {
+  async fetch(request: Request, env: { UPSTASH_BLOB_TOKEN: string }) {
+    const bucket = new Bucket({ token: env.UPSTASH_BLOB_TOKEN })
+    const size = Number(request.headers.get("content-length"))
+    if (!request.body || !size) return new Response("send a body with a content-length", { status: 411 })
+
+    const blob = await bucket.put("uploads/latest.bin", request.body, { size, maxSize: "100mb" })
+    return Response.json({ size: blob.size })
+  },
+}
+```
 
 ---
 
