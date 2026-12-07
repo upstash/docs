@@ -1,0 +1,134 @@
+---
+title: "Dropzone"
+description: "@upstash/react-dropzone: a drag and drop zone for React whose files upload straight to your bucket, with progress, previews and errors."
+---
+
+<Frame>
+  <img className="block dark:hidden" src="/img/blob/dropzone-light.gif" alt="Files dropped on the dropzone upload in parallel; a failed one is retried, a wrong type is refused, and a large video uploads in parts with pause and resume" />
+  <img className="hidden dark:block" src="/img/blob/dropzone-dark.gif" alt="Files dropped on the dropzone upload in parallel; a failed one is retried, a wrong type is refused, and a large video uploads in parts with pause and resume" />
+</Frame>
+
+[`@upstash/react-dropzone`](https://github.com/upstash/react-dropzone) is a drop zone for React built on [`useUpload`](/blob/uploads/upload-client#useupload). It has the same prop getters as [react-dropzone](https://github.com/react-dropzone/react-dropzone), but instead of a `File[]` it returns a live list of uploads: progress, image previews, errors and the stored blobs. It is headless, so the markup and styles are yours.
+
+<CodeGroup>
+```bash npm
+npm install @upstash/react-dropzone @upstash/blob
+```
+
+```bash pnpm
+pnpm add @upstash/react-dropzone @upstash/blob
+```
+
+```bash yarn
+yarn add @upstash/react-dropzone @upstash/blob
+```
+
+```bash bun
+bun add @upstash/react-dropzone @upstash/blob
+```
+</CodeGroup>
+
+---
+
+## The route
+
+The server side is an ordinary [upload handler](/blob/uploads/upload-handler). It decides who may upload, where each file goes, and which types and sizes it takes.
+
+```ts lib/uploads.ts
+import "server-only"
+import { BlobError, uniquePath, uploadHandler } from "@upstash/blob"
+import { getUser } from "./auth"
+import { sql } from "./db"
+
+export const uploads = uploadHandler({
+  constraints: { maxSize: "20mb", contentTypes: ["image/*", "application/pdf"] },
+
+  onBeforeUpload: async ({ request, file }) => {
+    const user = await getUser(request)
+    if (!user) throw new BlobError("unauthorized")
+
+    return { path: uniquePath(`${user.id}/${file.name}`), metadata: { owner: user.id } }
+  },
+
+  onUploadComplete: async ({ uploadId, metadata, url }) => {
+    // The browser retries this request on a flaky network, so a second call is a no-op.
+    await sql`
+      insert into files (upload_id, owner, url)
+      values (${uploadId}, ${metadata.owner}, ${url})
+      on conflict (upload_id) do nothing
+    `
+    return { uploadId }
+  },
+})
+```
+
+```ts app/api/upload/route.ts
+import { uploads } from "@/lib/uploads"
+
+export const { GET, POST } = uploads
+```
+
+The `constraints` are the only limits you write. The dropzone reads them from the route's [`GET`](/blob/uploads/upload-handler#the-get-endpoint), sets the picker's `accept` from them, and refuses a wrong type or an oversized file on the drop. The route checks again when the file is sent.
+
+---
+
+## The dropzone
+
+Bind the hook to the handler's type once, as with [`uploadHooks`](/blob/uploads/upload-client#uploadhooks):
+
+```ts lib/dropzone.ts
+"use client"
+import { dropzoneHooks } from "@upstash/react-dropzone"
+import type { uploads } from "./uploads"
+
+export const { useDropzone } = dropzoneHooks<typeof uploads>()
+```
+
+Then spread the prop getters on your own markup and render `uploads`:
+
+```tsx components/attachments.tsx
+"use client"
+import { useDropzone } from "@/lib/dropzone"
+
+export function Attachments() {
+  const { getRootProps, getInputProps, isDragActive, uploads } = useDropzone()
+
+  return (
+    <div {...getRootProps()} className={isDragActive ? "zone active" : "zone"}>
+      <input {...getInputProps()} />
+      <p>Drop files here, or click to pick them</p>
+
+      <ul>
+        {uploads.map((upload) => (
+          <li key={upload.id}>
+            {upload.preview && <img src={upload.preview} alt="" width={40} />}
+            {upload.file.name}
+            {upload.pending && <progress value={upload.percent} max={100} />}
+            {upload.status === "error" && <span>{upload.error.message}</span>}
+            {upload.pending && <button onClick={() => upload.cancel()}>Cancel</button>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+```
+
+Each entry of `uploads` is a [`useUpload` record](/blob/uploads/upload-client#the-record) plus a `preview` object URL for images. `upload.blob.data` is typed from `onUploadComplete`, so here it is `{ uploadId: string }` once the status is `done`.
+
+A handler with [several routes](/blob/uploads/upload-handler#multiple-routes) takes the route name, `useDropzone("avatar", { multiple: false })`, and a misspelled name does not compile. With a handler in [another language](/blob/uploads/upload-client#with-a-server-in-another-language), import `useDropzone` from `@upstash/react-dropzone` and pass the handler's URL: `useDropzone("/api/upload")`.
+
+---
+
+## What it adds to useUpload
+
+`useDropzone` takes every [`useUpload`](/blob/uploads/upload-client#useupload) option (`headers`, `concurrency`, `endpoint`, `onDone`, `onError`) and adds:
+
+- **Drag state.** `isDragActive`, `isDragAccept` and `isDragReject`, with accept and reject judged against the route's types while the file is still being dragged.
+- **Refusals in the same list.** A file that is empty, of a wrong type, too big, over `maxFiles` or failed by your `validator` is an entry with `status: "error"` and a `BlobError` code such as `too_large` or `content_type_not_allowed`. One list renders accepted and refused files alike.
+- **More ways in.** Click, keyboard, paste and folder drops on the root, or the whole window with `fullPage: true`.
+- **Form fields.** `autoUpload: false` holds dropped files as `idle` until `startIdle()`, and `onChange` hands the finished blobs to a form value.
+
+Coming from react-dropzone, swap the import and delete the upload code. `accept`, `maxSize` and `minSize` leave the client, since the route's `constraints` are the limits, and `acceptedFiles` and `fileRejections` become the one `uploads` array.
+
+The [README](https://github.com/upstash/react-dropzone#readme) lists every option and field. [`examples/nextjs`](https://github.com/upstash/react-dropzone/tree/main/examples/nextjs) is a styled dropzone to copy, with thumbnails, progress, pause and resume for large files, retry, a single-image avatar route and a form that uploads on submit.
