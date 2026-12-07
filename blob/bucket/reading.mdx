@@ -1,6 +1,6 @@
 ---
 title: "Reading"
-description: "get, info, exists and list, public URLs, and signed read URLs on a private bucket."
+description: "get with ranges and conditions, info, exists and list, public URLs, and signed read URLs on a private bucket."
 ---
 
 This page covers reading objects from your server: `get` for the bytes, `info` for the facts, `exists` for a boolean, `list` for a page of keys, and signed read URLs for a link that reads a private object without going through your server.
@@ -72,7 +72,83 @@ res.Body        // io.ReadCloser
 
 A missing object throws a `BlobError` with code `not_found`, status 404. See [Errors](/blob/reference/errors).
 
-There is no range option. For byte ranges, use an [S3 client](/blob/bucket/connecting#using-an-s3-client).
+### Part of an object, or only if it changed
+
+```ts
+const head = await bucket.get("videos/intro.mp4", { range: { offset: 0, length: 65_536 } })
+head.range  // { offset: 0, length: 65536 }, the part in head.body
+head.size   // 48_211_904, the whole object
+
+const fresh = await bucket.get("notes/1.md", { ifNoneMatch: cachedEtag })
+// throws not_modified when cachedEtag is still current
+```
+
+`get` takes a range and conditions in TypeScript. In Python and Go, use an [S3 client](/blob/bucket/connecting#using-an-s3-client) for these.
+
+| Option | Description |
+| --- | --- |
+| `range` | `{ offset, length }`, `{ offset }` to the end, `{ suffix }` for the last bytes, or a request's `Range` header value. |
+| `ifNoneMatch` | An etag, a comma-separated list of them, or `*`. Throws `not_modified` when one matches. |
+| `ifModifiedSince` | A `Date`. Throws `not_modified` when the object has not changed since. Ignored when `ifNoneMatch` is set. |
+| `ifMatch` | An etag, a list of them, or `*`. Throws `conflict` when none matches. |
+| `ifUnmodifiedSince` | A `Date`. Throws `conflict` when the object changed since. |
+
+`null` means not set for every option, so `request.headers.get("range")` can go in as it is.
+
+When storage answers with part of the object, `range` on the result says which part `body` holds, and `size` is still the size of the whole object. Without a range, or when the whole object comes back, `range` is not set.
+
+- **A range that runs past the end is cut short.** `{ offset: 5, length: 100 }` on a 10-byte object reads bytes 5 to 9, and `{ suffix: 20 }` reads all 10.
+- **A range that starts at or past the end throws `range_not_satisfiable`, status 416.** So does any range on an empty object. The error's `size` is the object's size; the SDK looks it up with one HEAD request, because storage does not send it.
+- **A `Range` header that is not one byte range is ignored, and the whole object comes back.** Several ranges (`bytes=0-1,4-5`), another unit, an end before the start, or anything malformed. This is what HTTP allows a server to do. The `bytes` unit is matched in any case.
+- **A length or suffix of 0, a negative number, or a fraction is refused with `invalid_input`** before any request is sent. So is a string carrying a line break or a character outside printable ASCII.
+- **Every etag the SDK returns can be passed back unchanged.** `ifNoneMatch` compares weakly, so `W/"9f3c..."` from a browser matches too. `ifMatch` compares strongly, so a weak etag never matches it.
+- **Conditions are checked before the range.** A matching `ifNoneMatch` throws `not_modified` even when the range is outside the object.
+
+### Serving a file from your own route
+
+```ts app/files/[...path]/route.ts
+import { BlobError, Bucket } from "@upstash/blob"
+import { getUser } from "@/lib/auth"
+
+const bucket = Bucket.fromEnv()
+
+export async function GET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
+  const user = await getUser(request)
+  if (!user) return new Response("Unauthorized", { status: 401 })
+  const path = `users/${user.id}/${(await params).path.join("/")}`
+
+  try {
+    const file = await bucket.get(path, {
+      range: request.headers.get("range"),
+      ifNoneMatch: request.headers.get("if-none-match"),
+    })
+    const headers = new Headers({
+      "content-type": file.contentType,
+      etag: file.etag,
+      "accept-ranges": "bytes",
+      "cache-control": "private, no-cache",
+    })
+    if (!file.range) return new Response(file.body, { headers })
+
+    const { offset, length } = file.range
+    headers.set("content-range", `bytes ${offset}-${offset + length - 1}/${file.size}`)
+    return new Response(file.body, { status: 206, headers })
+  } catch (e) {
+    if (!BlobError.is(e)) throw e
+    if (e.code === "not_modified") {
+      return new Response(null, { status: 304, headers: { etag: e.etag ?? "" } })
+    }
+    if (e.code === "range_not_satisfiable") {
+      const headers = e.size === undefined ? {} : { "content-range": `bytes */${e.size}` }
+      return new Response(null, { status: 416, headers })
+    }
+    if (e.code === "not_found") return new Response("Not found", { status: 404 })
+    throw e
+  }
+}
+```
+
+A video element seeks with `Range` and gets a 206; a repeat visit sends the etag back as `If-None-Match` and gets a 304 with no body. `not_modified` carries the current etag for that answer, and `range_not_satisfiable` carries the size for the `Content-Range` a 416 should have. Answer a 304 with no body: the error's JSON is for an upload route, not for this.
 
 ---
 
