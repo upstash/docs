@@ -2269,7 +2269,7 @@ client.GetObject(ctx, &s3.GetObjectInput{
 ```
 </CodeGroup>
 
-Buckets are backed by Cloudflare R2 and are S3-compatible. The client's `s3()` returns a config for an S3 client, for anything the SDK does not wrap: byte ranges, conditional GETs, delimiters and common prefixes, object tagging. The credentials in it are short-lived; see [Minting temporary credentials](/docs/blob/reference/signing#minting-temporary-credentials).
+Buckets are backed by Cloudflare R2 and are S3-compatible. The client's `s3()` returns a config for an S3 client, for anything the SDK does not wrap: delimiters and common prefixes, object tagging, and in Python and Go, byte ranges and conditional GETs. The credentials in it are short-lived; see [Minting temporary credentials](/docs/blob/reference/signing#minting-temporary-credentials).
 
 Wiring it into an S3 client: [TypeScript](/docs/blob/sdks/ts/overview#using-an-s3-client), [Python](/docs/blob/sdks/py/overview#using-an-s3-client), [Go](/docs/blob/sdks/go/overview#using-an-s3-client).
 
@@ -2650,7 +2650,83 @@ res.Body        // io.ReadCloser
 
 A missing object throws a `BlobError` with code `not_found`, status 404. See [Errors](/docs/blob/reference/errors).
 
-There is no range option. For byte ranges, use an [S3 client](/docs/blob/bucket/connecting#using-an-s3-client).
+### Part of an object, or only if it changed
+
+```ts
+const head = await bucket.get("videos/intro.mp4", { range: { offset: 0, length: 65_536 } })
+head.range  // { offset: 0, length: 65536 }, the part in head.body
+head.size   // 48_211_904, the whole object
+
+const fresh = await bucket.get("notes/1.md", { ifNoneMatch: cachedEtag })
+// throws not_modified when cachedEtag is still current
+```
+
+`get` takes a range and conditions in TypeScript. In Python and Go, use an [S3 client](/docs/blob/bucket/connecting#using-an-s3-client) for these.
+
+| Option | Description |
+| --- | --- |
+| `range` | `{ offset, length }`, `{ offset }` to the end, `{ suffix }` for the last bytes, or a request's `Range` header value. |
+| `ifNoneMatch` | An etag, a comma-separated list of them, or `*`. Throws `not_modified` when one matches. |
+| `ifModifiedSince` | A `Date`. Throws `not_modified` when the object has not changed since. Ignored when `ifNoneMatch` is set. |
+| `ifMatch` | An etag, a list of them, or `*`. Throws `conflict` when none matches. |
+| `ifUnmodifiedSince` | A `Date`. Throws `conflict` when the object changed since. |
+
+`null` means not set for every option, so `request.headers.get("range")` can go in as it is.
+
+When storage answers with part of the object, `range` on the result says which part `body` holds, and `size` is still the size of the whole object. Without a range, or when the whole object comes back, `range` is not set.
+
+* **A range that runs past the end is cut short.** `{ offset: 5, length: 100 }` on a 10-byte object reads bytes 5 to 9, and `{ suffix: 20 }` reads all 10.
+* **A range that starts at or past the end throws `range_not_satisfiable`, status 416.** So does any range on an empty object. The error's `size` is the object's size; the SDK looks it up with one HEAD request, because storage does not send it.
+* **A `Range` header that is not one byte range is ignored, and the whole object comes back.** Several ranges (`bytes=0-1,4-5`), another unit, an end before the start, or anything malformed. This is what HTTP allows a server to do. The `bytes` unit is matched in any case.
+* **A length or suffix of 0, a negative number, or a fraction is refused with `invalid_input`** before any request is sent. So is a string carrying a line break or a character outside printable ASCII.
+* **Every etag the SDK returns can be passed back unchanged.** `ifNoneMatch` compares weakly, so `W/"9f3c..."` from a browser matches too. `ifMatch` compares strongly, so a weak etag never matches it.
+* **Conditions are checked before the range.** A matching `ifNoneMatch` throws `not_modified` even when the range is outside the object.
+
+### Serving a file from your own route
+
+```ts app/files/[...path]/route.ts
+import { BlobError, Bucket } from "@upstash/blob"
+import { getUser } from "@/lib/auth"
+
+const bucket = Bucket.fromEnv()
+
+export async function GET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
+  const user = await getUser(request)
+  if (!user) return new Response("Unauthorized", { status: 401 })
+  const path = `users/${user.id}/${(await params).path.join("/")}`
+
+  try {
+    const file = await bucket.get(path, {
+      range: request.headers.get("range"),
+      ifNoneMatch: request.headers.get("if-none-match"),
+    })
+    const headers = new Headers({
+      "content-type": file.contentType,
+      etag: file.etag,
+      "accept-ranges": "bytes",
+      "cache-control": "private, no-cache",
+    })
+    if (!file.range) return new Response(file.body, { headers })
+
+    const { offset, length } = file.range
+    headers.set("content-range", `bytes ${offset}-${offset + length - 1}/${file.size}`)
+    return new Response(file.body, { status: 206, headers })
+  } catch (e) {
+    if (!BlobError.is(e)) throw e
+    if (e.code === "not_modified") {
+      return new Response(null, { status: 304, headers: { etag: e.etag ?? "" } })
+    }
+    if (e.code === "range_not_satisfiable") {
+      const headers = e.size === undefined ? {} : { "content-range": `bytes */${e.size}` }
+      return new Response(null, { status: 416, headers })
+    }
+    if (e.code === "not_found") return new Response("Not found", { status: 404 })
+    throw e
+  }
+}
+```
+
+A video element seeks with `Range` and gets a 206; a repeat visit sends the etag back as `If-None-Match` and gets a 304 with no body. `not_modified` carries the current etag for that answer, and `range_not_satisfiable` carries the size for the `Content-Range` a 416 should have. Answer a 304 with no body: the error's JSON is for an upload route, not for this.
 
 ***
 
@@ -3916,7 +3992,9 @@ The status is what an upload route answers with.
 | ---- | ------ | --------------- | --------------- |
 | `not_found` | 404 | `not found` | `get`, `info` or `copy` on a path that is not there. Storage answered `NoSuchKey` or `NoSuchUpload`. An unknown upload route. A completion whose object never landed. |
 | `already_exists` | 409 | `already exists` | `put` with overwrites refused against a path that already has an object. Carries the existing etag and size. |
-| `conflict` | 409 | `the object changed since it was read` | An if-unchanged etag did not match, or storage answered `PreconditionFailed`. Also a [JSON update](/docs/blob/bucket/writing#updating-json) giving up after its maximum attempts. |
+| `conflict` | 409 | `the object changed since it was read` | An if-unchanged etag did not match, or storage answered `PreconditionFailed`. Also a [JSON update](/docs/blob/bucket/writing#updating-json) giving up after its maximum attempts, and a `get` whose `ifMatch` or `ifUnmodifiedSince` failed. |
+| `not_modified` | 304 | `not modified since the copy the caller has` | A `get` whose `ifNoneMatch` or `ifModifiedSince` says the caller's copy is current. Carries the current etag. TypeScript only for now; see [Part of an object](/docs/blob/bucket/reading#part-of-an-object-or-only-if-it-changed). |
+| `range_not_satisfiable` | 416 | `the range starts at or past the end of the object` | A `get` whose range starts at or past the end, or any range on an empty object. Carries the object's size. TypeScript only for now. |
 | `content_type_not_allowed` | 400 | `content type not allowed` | The declared type is not in the allowed content types, or the file's leading bytes contradict the declaration. |
 | `invalid_input` | 400 | `invalid input` | Arguments the SDK will not accept: metadata outside printable ASCII, a malformed upload request body, `input` that fails the route's schema, a delete target that is none of the three shapes (in Python, both or neither of paths and `prefix=`), a signed URL for a path with an empty segment. Browser `upload()` or a hook's `start` where there is no `XMLHttpRequest`, such as a Node script. |
 | `too_large` | 413 | `too large` | Over the max size, over the route's constraints, or over what a single PUT can carry when multipart is off and the body needs parts. Also a 413 from storage or from your platform. |
@@ -3945,8 +4023,8 @@ Some codes carry extra details. Their names and types in each SDK: [TypeScript](
 | ------ | ------ |
 | Hint | Any code. `signature_mismatch` and `length_required` have a built-in one, and many call sites add their own. |
 | Failed paths | `partial_delete`: the paths that survived the delete. |
-| Etag | `already_exists`: the etag of what is already there. |
-| Size | `already_exists`: the size of what is already there. |
+| Etag | `already_exists`: the etag of what is already there. `not_modified`: the current etag. |
+| Size | `already_exists`: the size of what is already there. `range_not_satisfiable`: the object's size, when it could be read. |
 | Retry after | `mint_backoff`: seconds the credential service asked the caller to wait. On another code, only when you set it yourself. |
 | Cause | The underlying error, when there was one. |
 
@@ -4088,6 +4166,8 @@ Storage is Cloudflare R2. Its errors are normalized before they leave the SDK, f
 | ---------------- | ------- |
 | 404, or `NoSuchKey` / `NoSuchUpload` | `not_found` |
 | 412, or `PreconditionFailed` | `conflict` |
+| 304, on a `get` with a condition | `not_modified`, with storage's etag |
+| 416, on a `get` with a range | `range_not_satisfiable`, with the size from one HEAD request |
 | 401 | `unauthorized` |
 | 403 with `ExpiredToken`, `InvalidAccessKeyId` or `TokenRefreshRequired` | `unauthorized`, "storage refused the temporary credential", hinting that it expired mid-request and the SDK re-mints and retries once |
 | any other 403 | `signature_mismatch` |
@@ -4548,7 +4628,7 @@ Four record shapes come back from the SDK. They nest.
 | Object | path, URL, versioned URL, size, etag, uploaded at | `list`, `copy`, `move`, the JSON update |
 | Completed object | an object plus content type | `put`, the completion callback, a finished browser upload |
 | Info | an object plus content type and metadata | `info` |
-| Download | info plus the body | `get` |
+| Download | info plus the body, and which part of the object the body holds when a range was read | `get` |
 
 Object fields:
 
@@ -7430,7 +7510,7 @@ Defaults and lifetimes are on [Signed upload URLs](/docs/blob/bucket/writing#sig
 ## get
 
 ```ts
-get(path: string): Promise<BlobDownload>
+get(path: string, options?: GetOptions): Promise<BlobDownload>
 ```
 
 ```ts
@@ -7451,6 +7531,22 @@ const buffer = await new Response((await bucket.get("img/1.png")).body).arrayBuf
 ```
 
 A missing object throws `not_found`. See [get](/docs/blob/bucket/reading#get).
+
+```ts
+const part = await bucket.get("videos/intro.mp4", { range: request.headers.get("range") })
+part.range  // { offset: 0, length: 1024 } when storage answered with part of the object
+part.size   // the whole object
+```
+
+| `GetOptions` | Type | Description |
+| --- | --- | --- |
+| `range` | `{ offset: number; length?: number } \| { suffix: number } \| string \| null` | Bytes from `offset`, the last `suffix` bytes, or a `Range` header value. |
+| `ifNoneMatch` | `string \| null` | Throws `not_modified` when an etag matches. |
+| `ifModifiedSince` | `Date \| null` | Throws `not_modified` when unchanged since. |
+| `ifMatch` | `string \| null` | Throws `conflict` when no etag matches. |
+| `ifUnmodifiedSince` | `Date \| null` | Throws `conflict` when changed since. |
+
+`range_not_satisfiable` is thrown for a range that starts at or past the end. Behaviour and edge cases are on [Part of an object, or only if it changed](/docs/blob/bucket/reading#part-of-an-object-or-only-if-it-changed), with a route that serves 206, 304 and 416.
 
 ***
 
@@ -7624,7 +7720,7 @@ Four record types come back from the SDK. They nest. What each field means is on
 | `BlobObject` | `path`, `url?`, `versionedUrl?`, `size`, `etag`, `uploadedAt` | `list()`, `copy()`, `move()`, `updateJson()` |
 | `CompletedBlob` | `BlobObject` plus `contentType` | `put()`, `onUploadComplete`, a finished browser upload |
 | `BlobInfo` | `BlobObject` plus `contentType` and `metadata` | `info()` |
-| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` | `get()` |
+| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` and `range?: { offset: number; length: number }` | `get()` |
 
 | Field | Type |
 | --- | --- |
@@ -7702,8 +7798,8 @@ try {
 | `message` | `string` | Always. See [Messages](/docs/blob/reference/errors#messages). |
 | `hint` | `string \| undefined` | Any code. See [Hints](/docs/blob/reference/errors#hints-fold-into-the-message). |
 | `failed` | `string[] \| undefined` | `partial_delete`: the paths that survived the delete. |
-| `etag` | `string \| undefined` | `already_exists`: the etag of what is already there. |
-| `size` | `number \| undefined` | `already_exists`: the size of what is already there. |
+| `etag` | `string \| undefined` | `already_exists`: the etag of what is already there. `not_modified`: the current etag. |
+| `size` | `number \| undefined` | `already_exists`: the size of what is already there. `range_not_satisfiable`: the object's size, when it could be read. |
 | `retryAfter` | `number \| undefined` | `mint_backoff`: seconds the credential service asked the caller to wait. On another code, only when you set it yourself. |
 | `cause` | `unknown` | The underlying error, when there was one. Standard `Error.cause`. |
 
