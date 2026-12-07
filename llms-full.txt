@@ -2231,14 +2231,13 @@ The SDK sends its version, runtime and platform as headers on credential and sig
 
 <CodeGroup>
 ```ts TypeScript
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3"
+import { ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3"
 
 const { endpoint, region, bucket: name, credentials } = bucket.s3()
 const s3 = new S3Client({ endpoint, region, credentials })
 
-await s3.send(
-  new GetObjectCommand({ Bucket: name, Key: "reports/q3.pdf", Range: "bytes=0-1023" }),
-)
+// One level of "folders" under reports/: common prefixes, which list() does not return.
+await s3.send(new ListObjectsV2Command({ Bucket: name, Prefix: "reports/", Delimiter: "/" }))
 ```
 
 ```python Python
@@ -2695,13 +2694,18 @@ export async function GET(request: Request, { params }: { params: Promise<{ path
   if (!user) return new Response("Unauthorized", { status: 401 })
   const path = `users/${user.id}/${(await params).path.join("/")}`
 
+  // If-Range: the part only if the file is still this version, else the whole file.
+  const ifRange = request.headers.get("if-range")
+  const range = ifRange === null || ifRange.startsWith('"') ? request.headers.get("range") : null
+  const ifNoneMatch = request.headers.get("if-none-match")
+
   try {
-    const file = await bucket.get(path, {
-      // If-Range asks for the rest only if the file is unchanged. The whole file is always a
-      // correct answer, so the range is dropped rather than risk mixing two versions.
-      range: request.headers.has("if-range") ? null : request.headers.get("range"),
-      ifNoneMatch: request.headers.get("if-none-match"),
-    })
+    const file = await bucket
+      .get(path, { range, ifNoneMatch, ifMatch: range === null ? null : ifRange })
+      .catch((e) => {
+        if (BlobError.is(e) && e.code === "conflict") return bucket.get(path, { ifNoneMatch })
+        throw e
+      })
     const headers = new Headers({
       "content-type": file.contentType,
       "content-length": String(file.range?.length ?? file.size),
@@ -2729,7 +2733,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ path
 }
 ```
 
-A video element seeks with `Range` and gets a 206; a repeat visit sends the etag back as `If-None-Match` and gets a 304 with no body. A resumed download sends `If-Range` too, and gets the whole file again: `get` has no `If-Range` option, and serving the rest of a file that changed in between would corrupt the download. `not_modified` carries the current etag for that answer, and `range_not_satisfiable` carries the size for the `Content-Range` a 416 should have. Answer a 304 with no body: the error's JSON is for an upload route, not for this.
+A video element seeks with `Range` and gets a 206; a repeat visit sends the etag back as `If-None-Match` and gets a 304 with no body. A browser that already holds part of the file sends `If-Range` with its etag. `get` has no `If-Range` option, so the route sends that etag as `ifMatch`: an unchanged file answers with the part, and a changed one throws `conflict`, so the route reads the whole file instead of joining two versions. An `If-Range` date or weak etag gets the whole file. `not_modified` carries the current etag for that answer, and `range_not_satisfiable` carries the size for the `Content-Range` a 416 should have. Answer a 304 with no body: the error's JSON is for an upload route, not for this.
 
 ***
 
@@ -4631,7 +4635,7 @@ Four record shapes come back from the SDK. They nest.
 | Object | path, URL, versioned URL, size, etag, uploaded at | `list`, `copy`, `move`, the JSON update |
 | Completed object | an object plus content type | `put`, the completion callback, a finished browser upload |
 | Info | an object plus content type and metadata | `info` |
-| Download | info plus the body, and which part of the object the body holds when a range was read | `get` |
+| Download | info plus the body, and in TypeScript which part of the object the body holds when a range was read | `get` |
 
 Object fields:
 
@@ -7969,15 +7973,14 @@ Which requests are retried, and the default budget and backoff, are on [Retries]
 ## Using an S3 client
 
 ```ts
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3"
+import { ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3"
 import { bucket } from "@/lib/blob"
 
 const { endpoint, region, bucket: name, credentials } = bucket.s3()
 const s3 = new S3Client({ endpoint, region, credentials })
 
-await s3.send(
-  new GetObjectCommand({ Bucket: name, Key: "reports/q3.pdf", Range: "bytes=0-1023" }),
-)
+// One level of "folders" under reports/: common prefixes, which list() does not return.
+await s3.send(new ListObjectsV2Command({ Bucket: name, Prefix: "reports/", Delimiter: "/" }))
 ```
 
 `bucket.s3()` returns a config for `@aws-sdk/client-s3`. `endpoint` and `credentials` are async providers rather than values. Pass them through as they come, so the aws-sdk can pick up a fresh credential when the old one expires.
