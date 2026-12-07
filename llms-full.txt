@@ -3049,6 +3049,7 @@ Every option is optional.
 | Size | what the body carries | The exact length in bytes, for a stream whose size is not otherwise known. |
 | Allow overwrite | on | Off refuses the write if something is already at the path. The refusal is `already_exists`. Unlike Vercel Blob, the default overwrites, so `put` stays safe to retry. |
 | If unchanged | none | An etag. The write fails with `conflict` if the object changed since you read it. |
+| SHA-256 | none | The digest the body must have. Storage refuses a body that does not match with `checksum_mismatch` and stores nothing. TypeScript only. See [Checksums](#checksums). |
 | Multipart | the [multipart threshold](/docs/blob/uploads/large-files#the-multipart-threshold) | Bodies over this size go up in parts. Set it on to always use parts, or off to never use them. See [Large bodies](#large-bodies). |
 
 Sizes are byte counts like `4096`, `'20mb'`, or `'32MiB'` ([Types](/docs/blob/reference/types#size)). The content type grammar and wildcards are on [Constraints](/docs/blob/uploads/constraints).
@@ -3329,12 +3330,12 @@ bucket.Put(ctx, "u/7/profile.json", next, &blob.PutOptions{
 
 Turning allow-overwrite off refuses the write if anything is already at the path, with `already_exists` carrying the etag and size of what is there. If-unchanged takes an etag you read and refuses with `conflict` if somebody else wrote first. Both are enforced by storage, so there is no race window.
 
-Both turn multipart off, so a conditional write of a large body goes up as one request. Combining either with multipart forced on is refused with `invalid_input`:
+Both turn multipart off, so a conditional write of a large body goes up as one request. Combining either with multipart forced on is refused with `invalid_input`, and so is a body over the single-PUT ceiling of about 5 GiB with `too_large`:
 
 <CodeGroup>
 ```ts TypeScript
 await bucket.put("big.bin", body, { allowOverwrite: false, multipart: true })
-// BlobError: Multipart: allowOverwrite: false and ifUnchanged are single-PUT only
+// BlobError: Multipart: allowOverwrite: false, ifUnchanged and sha256 are single-PUT only
 ```
 
 ```python Python
@@ -3350,6 +3351,24 @@ bucket.Put(ctx, "big.bin", body, &blob.PutOptions{
 // *blob.Error: Multipart: NoOverwrite and IfUnchanged are single-PUT only
 ```
 </CodeGroup>
+
+***
+
+## Checksums
+
+```ts TypeScript
+// The digest the uploader declared, such as one from a release manifest.
+await bucket.put("releases/v2.tar.gz", body, { sha256: manifest.sha256 })
+
+// A body that does not match is refused and nothing is stored:
+// BlobError: The body did not match its sha256 -- code 'checksum_mismatch', status 400
+```
+
+Pass the SHA-256 a body should have, as 64 hex characters in either case or as the 32 raw bytes (`ArrayBuffer` or `Uint8Array`). Storage hashes the bytes it receives and refuses the write with `checksum_mismatch` when they differ. Nothing is stored, and an object already at the path is left as it was. The SDK does not hash the body itself, so a stream still goes straight through. Any other value is refused with `invalid_input` before a request is made.
+
+A checksum covers the whole object, so like the conditional writes it is single-PUT only: the body goes up as one request whatever its size, up to about 5 GiB. Combining it with multipart forced on is refused with `invalid_input`. It works with every other option, including the conditional writes, which storage checks first.
+
+Only the TypeScript SDK takes a checksum.
 
 ***
 
@@ -3918,10 +3937,11 @@ The status is what an upload route answers with.
 | `already_exists` | 409 | `already exists` | `put` with overwrites refused against a path that already has an object. Carries the existing etag and size. |
 | `conflict` | 409 | `the object changed since it was read` | An if-unchanged etag did not match, or storage answered `PreconditionFailed`. Also a [JSON update](/docs/blob/bucket/writing#updating-json) giving up after its maximum attempts. |
 | `content_type_not_allowed` | 400 | `content type not allowed` | The declared type is not in the allowed content types, or the file's leading bytes contradict the declaration. |
-| `invalid_input` | 400 | `invalid input` | Arguments the SDK will not accept: metadata outside printable ASCII, a malformed upload request body, `input` that fails the route's schema, a delete target that is none of the three shapes (in Python, both or neither of paths and `prefix=`), a signed URL for a path with an empty segment. Browser `upload()` or a hook's `start` where there is no `XMLHttpRequest`, such as a Node script. |
-| `too_large` | 413 | `too large` | Over the max size, over the route's constraints, or over what a single PUT can carry when multipart is off and the body needs parts. Also a 413 from storage or from your platform. |
+| `invalid_input` | 400 | `invalid input` | Arguments the SDK will not accept: metadata outside printable ASCII, a malformed upload request body, `input` that fails the route's schema, a delete target that is none of the three shapes (in Python, both or neither of paths and `prefix=`), a signed URL for a path with an empty segment, a SHA-256 that is not 64 hex characters or 32 bytes, a streamed body that ends short of its declared size or runs past it. Browser `upload()` or a hook's `start` where there is no `XMLHttpRequest`, such as a Node script. |
+| `too_large` | 413 | `too large` | Over the max size, over the route's constraints, or over what a single PUT can carry when multipart is off, or the write is single-PUT only, and the body needs parts. Also a 413 from storage or from your platform. |
 | `empty_body` | 400 | `empty body` | A zero-byte file at `begin`, or a `put` from an incoming request with no body left to read. |
 | `length_required` | 411 | `length required` | `put` of an unknown-length stream with neither a size nor a max size. |
+| `checksum_mismatch` | 400 | `the body did not match its sha256` | `put` with a [SHA-256](/docs/blob/bucket/writing#checksums) the bytes storage received do not match. Storage answered `BadDigest`, and nothing was stored. |
 | `signature_mismatch` | 403 | `signature mismatch` | A 403 from storage that is not a credential problem: the body length or type does not match what was signed. Also a completion where the stored size is not the declared size. |
 | `unauthorized` | 401 | `unauthorized` | The bucket token was rejected, or your own auth check refused the upload. |
 | `forbidden` | 403 | `forbidden` | A completion token that is not valid for this route, or has expired. Also a signed URL Upstash refused for the bucket, such as an upload URL on a read-only bucket; the error's cause says why (`reason` in Python). |
@@ -4094,6 +4114,7 @@ Storage is Cloudflare R2. Its errors are normalized before they leave the SDK, f
 | 429, or `SlowDown` / `TooManyRequests` | `rate_limited`, "storage rate limited the request" |
 | 503 | `not_ready` |
 | 413, or `EntityTooLarge` | `too_large` |
+| `BadDigest` | `checksum_mismatch` |
 | anything else | `request_failed`, message `storage responded <status> <Code>`, with storage's own `<Message>` on the error's cause |
 
 For that last row the status is passed through, except that a 5xx becomes 502, since the failure is upstream of your app rather than in it.
@@ -7266,6 +7287,7 @@ Every option is optional. Behaviour and defaults are on [Writing](/docs/blob/buc
 | `size` | `number` | The exact length in bytes, for a stream whose size is not otherwise known. |
 | `allowOverwrite` | `boolean` | `false` refuses the write if something is already at the path. See [Conditional writes](/docs/blob/bucket/writing#conditional-writes). |
 | `ifUnchanged` | `string` | An etag. The write fails with `conflict` if the object changed since you read it. |
+| `sha256` | `string \| ArrayBuffer \| Uint8Array` | The body's SHA-256, as 64 hex characters or the 32 bytes. A body that does not match is refused with `checksum_mismatch`. See [Checksums](/docs/blob/bucket/writing#checksums). |
 | `multipart` | `boolean \| Size` | Where a body stops being one PUT. See [Large bodies](/docs/blob/bucket/writing#large-bodies). |
 
 The result is a [`CompletedBlob`](#records):
@@ -7322,7 +7344,24 @@ await bucket.put("export.csv", stream, { maxSize: "10mb" })
 await bucket.put("export.csv", stream, { size: 5000 })
 ```
 
-A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/docs/blob/bucket/writing#streams-and-unknown-lengths).
+A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/docs/blob/bucket/writing#streams-and-unknown-lengths). One that ends short of `size`, or runs past it, throws `invalid_input` and nothing is stored.
+
+On Cloudflare Workers a request body goes straight through the same way, without being buffered. Pass the `Request` itself, or its body with the length it declared:
+
+```ts src/index.ts
+import { Bucket } from "@upstash/blob"
+
+export default {
+  async fetch(request: Request, env: { UPSTASH_BLOB_TOKEN: string }) {
+    const bucket = new Bucket({ token: env.UPSTASH_BLOB_TOKEN })
+    const size = Number(request.headers.get("content-length"))
+    if (!request.body || !size) return new Response("send a body with a content-length", { status: 411 })
+
+    const blob = await bucket.put("uploads/latest.bin", request.body, { size, maxSize: "100mb" })
+    return Response.json({ size: blob.size })
+  },
+}
+```
 
 ***
 
@@ -9328,7 +9367,7 @@ bucket.Put(ctx, "logs/today.ndjson", lines, &blob.PutOptions{
 The multipart option takes a size, or a switch. In Go those are `blob.MultipartOver(size)`, `blob.MultipartAlways` and `blob.MultipartNever`. A size becomes the threshold for that handler, route or write. Set it on to always use parts, or off to never use them. On a handler it is the default for every route, and a route overrides it.
 
 * Multipart off on a body over the single-PUT ceiling of about 5 GiB throws `too_large`.
-* On a server `put`, conditional writes are single-PUT only; see [Conditional writes](/docs/blob/bucket/writing#conditional-writes).
+* On a server `put`, conditional writes and a [checksum](/docs/blob/bucket/writing#checksums) are single-PUT only; see [Conditional writes](/docs/blob/bucket/writing#conditional-writes).
 * An unparseable size (`'100 megs'`) throws at startup, where the option is written.
 
 Turning multipart on for every size costs no extra browser requests, only two extra round trips between your server and storage.
