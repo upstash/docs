@@ -100,7 +100,7 @@ When storage answers with part of the object, `range` on the result says which p
 - **A range that runs past the end is cut short.** `{ offset: 5, length: 100 }` on a 10-byte object reads bytes 5 to 9, and `{ suffix: 20 }` reads all 10.
 - **A range that starts at or past the end throws `range_not_satisfiable`, status 416.** So does any range on an empty object. The error's `size` is the object's size; the SDK looks it up with one HEAD request, because storage does not send it.
 - **A `Range` header that is not one byte range is ignored, and the whole object comes back.** Several ranges (`bytes=0-1,4-5`), another unit, an end before the start, or anything malformed. This is what HTTP allows a server to do. The `bytes` unit is matched in any case.
-- **A length or suffix of 0, a negative number, or a fraction is refused with `invalid_input`** before any request is sent. So is a string carrying a line break or a character outside printable ASCII.
+- **A length or suffix of 0, a negative number, or a fraction is refused with `invalid_input`** before any request is sent. So is a string carrying a line break or another control character. A byte past ASCII, which a client can send, makes a `Range` header unreadable, so it is ignored, and makes an `ifNoneMatch` match nothing, so the whole object comes back; in `ifMatch` it is refused.
 - **Every etag the SDK returns can be passed back unchanged.** `ifNoneMatch` compares weakly, so `W/"9f3c..."` from a browser matches too. `ifMatch` compares strongly, so a weak etag never matches it.
 - **Conditions are checked before the range.** A matching `ifNoneMatch` throws `not_modified` even when the range is outside the object.
 
@@ -119,11 +119,14 @@ export async function GET(request: Request, { params }: { params: Promise<{ path
 
   try {
     const file = await bucket.get(path, {
-      range: request.headers.get("range"),
+      // If-Range asks for the rest only if the file is unchanged. The whole file is always a
+      // correct answer, so the range is dropped rather than risk mixing two versions.
+      range: request.headers.has("if-range") ? null : request.headers.get("range"),
       ifNoneMatch: request.headers.get("if-none-match"),
     })
     const headers = new Headers({
       "content-type": file.contentType,
+      "content-length": String(file.range?.length ?? file.size),
       etag: file.etag,
       "accept-ranges": "bytes",
       "cache-control": "private, no-cache",
@@ -148,7 +151,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ path
 }
 ```
 
-A video element seeks with `Range` and gets a 206; a repeat visit sends the etag back as `If-None-Match` and gets a 304 with no body. `not_modified` carries the current etag for that answer, and `range_not_satisfiable` carries the size for the `Content-Range` a 416 should have. Answer a 304 with no body: the error's JSON is for an upload route, not for this.
+A video element seeks with `Range` and gets a 206; a repeat visit sends the etag back as `If-None-Match` and gets a 304 with no body. A resumed download sends `If-Range` too, and gets the whole file again: `get` has no `If-Range` option, and serving the rest of a file that changed in between would corrupt the download. `not_modified` carries the current etag for that answer, and `range_not_satisfiable` carries the size for the `Content-Range` a 416 should have. Answer a 304 with no body: the error's JSON is for an upload route, not for this.
 
 ---
 
