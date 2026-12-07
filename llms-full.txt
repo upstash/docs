@@ -7795,7 +7795,7 @@ The package bundles these docs at `node_modules/@upstash/blob/docs/`.
 | `@upstash/blob/browser` | the browser | `upload`, `BlobError`, `formatBytes` |
 | `@upstash/blob/react` | the browser | `uploadHooks`, `useUpload`, `useServerUpload`, `BlobError`, `formatBytes` |
 
-`/browser` and `/react` are the [browser client](/docs/blob/uploads/upload-client). They talk to an upload route over HTTP, so the route behind them can be written with any server SDK.
+`/browser` and `/react` are the [browser client](/docs/blob/uploads/upload-client). They talk to an upload route over HTTP, so the route behind them can be written with any server SDK. For a drag and drop zone, [`@upstash/react-dropzone`](/docs/blob/uploads/dropzone) builds on `/react`.
 
 ***
 
@@ -9035,6 +9035,137 @@ A refusal here is `too_large`, `content_type_not_allowed`, `invalid_content_type
 
 `put` takes the same content types and max size options, with the same grammar, aliases and byte check, for bytes that pass through your own route. See [Writing](/docs/blob/bucket/writing#put).
 
+# Dropzone
+Source: https://upstash.com/docs/blob/uploads/dropzone
+
+  <img className="block dark:hidden" alt="Files dropped on the dropzone upload in parallel; a failed one is retried, a wrong type is refused, and a large video uploads in parts with pause and resume" />
+  <img className="hidden dark:block" alt="Files dropped on the dropzone upload in parallel; a failed one is retried, a wrong type is refused, and a large video uploads in parts with pause and resume" />
+
+[`@upstash/react-dropzone`](https://github.com/upstash/react-dropzone) is a drop zone for React built on [`useUpload`](/docs/blob/uploads/upload-client#useupload). It has the same prop getters as [react-dropzone](https://github.com/react-dropzone/react-dropzone), but instead of a `File[]` it returns a live list of uploads: progress, image previews, errors and the stored blobs. It is headless, so the markup and styles are yours.
+
+<CodeGroup>
+```bash npm
+npm install @upstash/react-dropzone @upstash/blob
+```
+
+```bash pnpm
+pnpm add @upstash/react-dropzone @upstash/blob
+```
+
+```bash yarn
+yarn add @upstash/react-dropzone @upstash/blob
+```
+
+```bash bun
+bun add @upstash/react-dropzone @upstash/blob
+```
+</CodeGroup>
+
+***
+
+## The route
+
+The server side is an ordinary [upload handler](/docs/blob/uploads/upload-handler). It decides who may upload, where each file goes, and which types and sizes it takes.
+
+```ts lib/uploads.ts
+import "server-only"
+import { BlobError, uniquePath, uploadHandler } from "@upstash/blob"
+import { getUser } from "./auth"
+import { sql } from "./db"
+
+export const uploads = uploadHandler({
+  constraints: { maxSize: "20mb", contentTypes: ["image/*", "application/pdf"] },
+
+  onBeforeUpload: async ({ request, file }) => {
+    const user = await getUser(request)
+    if (!user) throw new BlobError("unauthorized")
+
+    return { path: uniquePath(`${user.id}/${file.name}`), metadata: { owner: user.id } }
+  },
+
+  onUploadComplete: async ({ uploadId, metadata, url }) => {
+    // The browser retries this request on a flaky network, so a second call is a no-op.
+    await sql`
+      insert into files (upload_id, owner, url)
+      values (${uploadId}, ${metadata.owner}, ${url})
+      on conflict (upload_id) do nothing
+    `
+    return { uploadId }
+  },
+})
+```
+
+```ts app/api/upload/route.ts
+import { uploads } from "@/lib/uploads"
+
+export const { GET, POST } = uploads
+```
+
+The route's `constraints` are the type and size limits. The dropzone reads them from the route's [`GET`](/docs/blob/uploads/upload-handler#the-get-endpoint), sets the picker's `accept` from them, and refuses a wrong type or an oversized file on the drop, before any request. A file dropped before the `GET` answers is sent, and the route decides. The route checks every file again either way.
+
+***
+
+## The dropzone
+
+Bind the hook to the handler's type once, as with [`uploadHooks`](/docs/blob/uploads/upload-client#uploadhooks):
+
+```ts lib/dropzone.ts
+"use client"
+import { dropzoneHooks } from "@upstash/react-dropzone"
+import type { uploads } from "./uploads"
+
+export const { useDropzone } = dropzoneHooks<typeof uploads>()
+```
+
+Then spread the prop getters on your own markup and render `uploads`:
+
+```tsx components/attachments.tsx
+"use client"
+import { useDropzone } from "@/lib/dropzone"
+
+export function Attachments() {
+  const { getRootProps, getInputProps, isDragActive, uploads } = useDropzone()
+
+  return (
+    <div {...getRootProps()} className={isDragActive ? "zone active" : "zone"}>
+      <input {...getInputProps()} />
+      <p>Drop files here, or click to pick them</p>
+
+      <ul>
+        {uploads.map((upload) => (
+          <li key={upload.id}>
+            {upload.preview && <img src={upload.preview} alt="" width={40} />}
+            {upload.file.name}
+            {upload.pending && <progress value={upload.percent} max={100} />}
+            {upload.status === "error" && <span>{upload.error.message}</span>}
+            {upload.pending && <button onClick={() => upload.cancel()}>Cancel</button>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+```
+
+Each entry of `uploads` is a [`useUpload` record](/docs/blob/uploads/upload-client#the-record) plus a `preview` object URL for images. `upload.blob.data` is typed from `onUploadComplete`, so here it is `{ uploadId: string }` once the status is `done`.
+
+A handler with [several routes](/docs/blob/uploads/upload-handler#multiple-routes) takes the route name, `useDropzone("avatar", { multiple: false })`, and a misspelled name does not compile. With a handler in [another language](/docs/blob/uploads/upload-client#with-a-server-in-another-language), import `useDropzone` from `@upstash/react-dropzone` and pass the handler's URL: `useDropzone("/api/upload")`.
+
+***
+
+## What it adds to useUpload
+
+`useDropzone` takes every [`useUpload`](/docs/blob/uploads/upload-client#useupload) option (`headers`, `concurrency`, `endpoint`, `onDone`, `onError`) and adds:
+
+* **Drag state.** `isDragActive`, `isDragAccept` and `isDragReject`, with accept and reject judged against the route's types while the file is still being dragged.
+* **More refusals on the drop.** Besides an oversized file, a wrong type, an empty file, a file over `maxFiles` and one your `validator` fails are refused without a request. Each is an entry in `uploads` with `status: "error"` and a `BlobError` code such as `content_type_not_allowed`.
+* **More ways in.** Click, keyboard, paste and folder drops on the root, or the whole window with `fullPage: true`.
+* **Form fields.** `autoUpload: false` holds dropped files as `idle` until `startIdle()`, and `onChange` hands the finished blobs to a form value.
+
+Coming from react-dropzone, swap the import and delete the upload code. `accept` and `maxSize` leave the client, since the route's `constraints` are the limits, a minimum size goes in a `validator`, and `acceptedFiles` and `fileRejections` become the one `uploads` array.
+
+The [README](https://github.com/upstash/react-dropzone#readme) lists every option and field. [`examples/nextjs`](https://github.com/upstash/react-dropzone/tree/main/examples/nextjs) is a styled dropzone to copy, with thumbnails, progress, pause and resume for large files, retry, a single-image avatar route and a form that uploads on submit.
+
 # Large Files
 Source: https://upstash.com/docs/blob/uploads/large-files
 
@@ -9409,7 +9540,7 @@ A server `put` uses the same threshold and the same multipart option. Over the t
 # Upload Client
 Source: https://upstash.com/docs/blob/uploads/upload-client
 
-`@upstash/blob/react` is the browser side of a direct upload. `uploadHooks` binds the hooks to your [upload handler](/docs/blob/uploads/upload-handler), and `useUpload` runs the upload and reports its progress. There is a plain function for apps without React, and `useServerUpload` for routes where the bytes do pass through your app.
+`@upstash/blob/react` is the browser side of a direct upload. `uploadHooks` binds the hooks to your [upload handler](/docs/blob/uploads/upload-handler), and `useUpload` runs the upload and reports its progress. There is a plain function for apps without React, and `useServerUpload` for routes where the bytes do pass through your app. For a drag and drop zone, [`@upstash/react-dropzone`](/docs/blob/uploads/dropzone) builds on `useUpload`.
 
 The browser client is JavaScript, but the server behind it can be any server SDK. Every upload handler speaks the same protocol, so the hooks, the record and the errors on these pages are the same whichever language runs the route. See [With a server in another language](#with-a-server-in-another-language).
 
