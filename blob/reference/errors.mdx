@@ -118,12 +118,13 @@ Messages are sentence-cased, so an app can print the message directly. A message
 
 A message never carries a credential, a token, or an internal path. Every message is assembled from a code, a caller-supplied string, an HTTP status, or the reason Upstash's signing service gave. A suspended or read-only bucket is the exception: that notice is meant for you, not your users, so it is on the error's cause instead.
 
-### Hints fold into the message
+### Hints
 
 <CodeGroup>
 ```ts TypeScript
-new BlobError("length_required").message
-// 'Length required (pass { size } or { maxSize } so the length is known before the first byte)'
+const e = new BlobError("length_required")
+e.message // 'Length required'
+e.hint    // 'pass { size } or { maxSize } so the length is known before the first byte'
 ```
 
 ```python Python
@@ -138,7 +139,7 @@ blob.NewError(blob.CodeLengthRequired, blob.ErrorOptions{}).Message
 ```
 </CodeGroup>
 
-A hint is appended to the message in parentheses, so printing the message alone is enough. The hint is still there separately if you want to lay it out yourself. A message that already contains its hint is not doubled.
+A hint is the detail a developer needs: the MIME type that was refused, the schema issue, what storage answered. In TypeScript it stays on its own field, so the message is short enough to show to the person uploading, and the browser SDK and the React hooks log the hint with `console.warn` when `NODE_ENV` is `development`. Python and Go append the hint to the message in parentheses, so printing the message alone is enough; the hint is still there separately, and a message that already contains its hint is not doubled.
 
 `signature_mismatch` and `length_required` have a built-in hint. Its text in each SDK: [TypeScript](/blob/sdks/ts/errors#built-in-hints), [Python](/blob/sdks/py/errors#built-in-hints), [Go](/blob/sdks/go/errors#built-in-hints).
 
@@ -188,7 +189,7 @@ An upload route, in any server SDK, answers every refusal with the error's own c
 A route runs its [error callback](/blob/uploads/upload-handler#handling-errors) first. If it returns a response, that is the answer; if it returns a `BlobError`, the answer is that error's JSON at its own status. Otherwise the throw falls through three cases:
 
 1. **A `BlobError` is answered as itself**, at its own status, with its hint, failed paths, etag, size and retry-after when they are set.
-2. **An app error carrying a `status` between 400 and 599 is mapped through the table below.** This is how an auth check that throws its own 401 reaches the browser as `unauthorized`.
+2. **An app error carrying a `status` between 400 and 599 is mapped through the table below.** This is how an auth check that throws its own 401 reaches the browser as `unauthorized`. In TypeScript, a 5xx error's own message goes on the hint and the browser shows "Upload failed. Try again", since a 5xx's text is usually a crash's.
 3. **Anything else is treated as your bug and rethrown**, so your framework logs it with its stack rather than masking it as a generic 500.
 
 In Go the status in case 2 comes from a `StatusCode() int` method on the error, and case 3 has nothing to rethrow to: the handler logs the error on its `Logger` and answers a 500 with no detail. See [Refusing](/blob/sdks/go/upload-handler#refusing).
@@ -204,6 +205,10 @@ In Go the status in case 2 comes from a `StatusCode() int` method on the error, 
 | 429 | `rate_limited` |
 
 Any other status becomes `request_failed`, keeping the status it arrived with.
+
+A TypeScript route answers a storage failure, such as a rejected bucket token or a refused signature, as "Upload failed. Try again later", with what storage said on the hint. The person uploading cannot fix either, so storage's `unauthorized` and `forbidden` reach the browser as `request_failed` rather than reading as their session ending. The status is kept, so the browser retries exactly as it would have. Your error callback still receives the original error.
+
+When a route answers with a status and a body that is not a `BlobError`, such as a `useServerUpload` route of your own, the browser shows the body's `error` or `message` string on a 4xx, unless it is just the status's reason phrase (`"Unauthorized"`) or a code (`"NOT_AUTHENTICATED"`). Otherwise it shows a plain message for the status, such as "Sign in to upload" for a 401, and the status goes on the hint.
 
 A throw out of the completion callback also deletes the completed object before the error is answered. See [Recording the upload](/blob/uploads/upload-handler#recording-the-upload).
 
@@ -233,22 +238,25 @@ For that last row the status is passed through, except that a 5xx becomes 502, s
 
 Some failures never reach your route, so the browser names them itself.
 
-**A PUT that fails with no status and no bytes sent** was refused by the browser before it went out, and the reason is never visible to script because it is the preflight that failed:
+**A PUT that fails with no status and no bytes sent** was refused by the browser before it went out, and the reason is never visible to script because it is the preflight that failed. The message is "Upload failed. Try again later", and the hint names the cause:
 
 ```
-the browser blocked the request before sending any bytes, which is almost always CORS:
-the bucket has to allow PUT and the signed headers from this origin
+failed after 3 attempts: the browser blocked the request before sending any bytes,
+which is almost always CORS: the bucket's CORS origins must include
+https://app.example.com; add it in the Upstash Console under the bucket's CORS settings
 ```
+
+When the browser is offline instead, the message is "Could not connect. Check your connection and try again".
 
 Buckets allow every origin by default, so this only shows up on a bucket whose CORS policy was narrowed. Add the page origin with `upstash blob cors <bucket> <origins...>`, which replaces the bucket's list, so name every origin you want to keep, or add it in the Upstash Console under the bucket's CORS settings.
 
 **A 403 on a freshly minted presign** becomes `signature_mismatch`. A 401 or 403 on an older URL is read as an expired signature and the browser asks the route for a new one instead. See [Retries](/blob/uploads/large-files#retries).
 
-**Exhausted retries** become `request_failed`, carrying the attempt count and the last status, hinted with what to do next:
+**Exhausted retries** become `request_failed` with the message "Upload failed. Try again", and a hint carrying the attempt count, the last status and what to do next:
 
 ```
-Upload failed after 8 attempts (last status 500) (the parts that landed are kept:
-task.retry(), or pick the same file again)
+failed after 8 attempts (last status 500); the parts that landed are kept:
+task.retry(), or pick the same file again
 ```
 
 **A canceled upload rejects with an `AbortError`, not a `BlobError`.** The record's status is `canceled` and it carries no `error` at all, so a cancel never renders as a failure.
@@ -272,11 +280,11 @@ if (upload?.status === "error" && upload.error.code === "too_large") {
 
 This applies to `useServerUpload` and any route of your own that the bytes pass through. It does not apply to direct browser uploads.
 
-Vercel caps a serverless request body at 4.5MB, AWS Lambda at 6MB, and Cloudflare at 100MB on the free plan. A file over that cap is refused with a 413 that never reached your route, so it carries no code of its own. The SDK turns it into `too_large` and attaches the cap as a hint:
+Vercel caps a serverless request body at 4.5MB, AWS Lambda at 6MB, and Cloudflare at 100MB on the free plan. A file over that cap is refused with a 413 that never reached your route, so it carries no code of its own. The SDK turns it into `too_large` with the message "The file is too large" and attaches the cap as a hint:
 
 ```
-Too large (Vercel caps a serverless request body at 4.5MB, AWS Lambda at 6MB,
-Cloudflare at 100MB on the free plan)
+Vercel caps a serverless request body at 4.5MB, AWS Lambda at 6MB,
+Cloudflare at 100MB on the free plan
 ```
 
 Keep a proxied route's own max size under the platform's cap, so the refusal comes from your code with your wording. A file bigger than the cap needs a direct browser upload instead.
