@@ -57,6 +57,8 @@ const PREAMBLE = `## Start here
 - [Set up Upstash in your agent](https://upstash.com/get-started.md): the agent playbook for installing the remote Upstash MCP server and the Upstash skills. From a terminal, run \`npx -y upstash@latest setup --<agent> --yes\` with the flag for your agent: \`--claude\`, \`--codex\`, \`--cursor\`, \`--gemini\`, \`--vscode\`, \`--copilot\` or \`--opencode\`.
 
 <Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis — free, no signup; response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly.
+
   Upstash also provides an MCP server (/docs/agent-resources/mcp) to manage and debug your Upstash resources directly from an agent, and an agent-friendly CLI (/docs/agent-resources/cli) for your terminal or CI/CD pipelines.
 </Tip>`;
 
