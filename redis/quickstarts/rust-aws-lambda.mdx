@@ -1,0 +1,143 @@
+---
+title: "Rust Redis on AWS Lambda (cargo-lambda)"
+sidebarTitle: "AWS Lambda"
+description: "Use Redis from a Rust AWS Lambda function: connect to Upstash Redis with redis-rs, reuse the connection across invocations, and build and deploy with cargo-lambda."
+---
+
+<Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
+</Tip>
+
+This quickstart builds an HTTP Lambda function in Rust that counts requests in
+Upstash Redis. It uses [redis-rs](https://github.com/redis-rs/redis-rs) over
+TLS, the [Lambda Rust runtime](https://github.com/aws/aws-lambda-rust-runtime)
+and [cargo-lambda](https://www.cargo-lambda.info) to build, test and deploy.
+
+### Prerequisites
+
+- [Rust](https://rustup.rs) and [cargo-lambda](https://www.cargo-lambda.info/guide/installation.html)
+- AWS credentials configured for the AWS CLI (cargo-lambda uses the same ones)
+
+### Database Setup
+
+Create a Redis database using the [Upstash Console](https://console.upstash.com)
+or [Upstash CLI](https://github.com/upstash/cli). Pick the AWS region where
+your function will run. Open the database page, go to the **Connect** section
+and select the **TCP** tab. Copy the connection string:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379
+```
+
+### Project Setup
+
+Create a binary crate:
+
+```shell
+cargo new lambda-upstash && cd lambda-upstash
+```
+
+Replace the `[dependencies]` section of `Cargo.toml`:
+
+```toml Cargo.toml
+[dependencies]
+lambda_http = "1"
+redis = { version = "1.8", features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
+rustls = "0.23"
+serde_json = "1"
+tokio = { version = "1", features = ["macros"] }
+```
+
+See [Connect Your Client](/redis/howto/connect-client#rust) for what the
+redis-rs features do.
+
+## How do I use Redis in a Rust Lambda function?
+
+Replace `src/main.rs`:
+
+```rust src/main.rs
+use lambda_http::{Body, Error, Request, Response, run, service_fn};
+use redis::{AsyncCommands, aio::ConnectionManager};
+use serde_json::json;
+
+async fn handler(mut redis: ConnectionManager, _event: Request) -> Result<Response<Body>, Error> {
+    let count: i64 = redis.incr("counter", 1).await?;
+
+    let response = Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(json!({ "count": count }).to_string().into())?;
+    Ok(response)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    // Pick the crypto backend for TLS once, before the first connection.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("could not install the rustls crypto provider");
+
+    // Runs once per execution environment: warm invocations reuse the connection.
+    let client = redis::Client::open(std::env::var("REDIS_URL")?)?;
+    let redis = client.get_connection_manager().await?;
+
+    run(service_fn(|event| handler(redis.clone(), event))).await
+}
+```
+
+## Should a Rust Lambda reuse its Redis connection?
+
+Yes. `main` runs once when Lambda starts an execution environment, and the
+environment then handles many invocations one after another. Opening the
+connection in `main` means only the cold start pays for the TLS handshake;
+warm invocations send their command over the open connection. Cloning a
+`ConnectionManager` is cheap and shares that connection.
+
+Each concurrent execution environment holds one connection, so the number of
+open connections follows your function's concurrency. If you run thousands of
+concurrent instances, check the connection limit of your
+[plan](https://upstash.com/pricing/redis), or call the
+[REST API](/redis/features/restapi) over HTTPS instead, which holds no
+connection at all. The [Cloudflare Workers quickstart](/redis/quickstarts/rust-cloudflare-workers)
+shows a small REST client in Rust.
+
+## Run Locally
+
+Put the connection string in a `.env` file:
+
+```shell .env
+REDIS_URL="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379"
+```
+
+Start the local Lambda emulator:
+
+```shell
+cargo lambda watch --env-file .env
+```
+
+In another terminal, call the function through its local function URL:
+
+```shell
+curl http://localhost:9000/lambda-url/lambda-upstash/
+# {"count":1}
+```
+
+## Deploy
+
+Build for the Graviton (arm64) runtime and deploy with a public function URL:
+
+```shell
+cargo lambda build --release --arm64
+cargo lambda deploy --env-file .env --enable-function-url
+```
+
+The command prints the function URL. Call it to check the counter. The
+connection string becomes a Lambda environment variable, which Lambda encrypts
+at rest. To rotate it without redeploying, keep it in AWS Secrets Manager
+instead.
+
+## Next steps
+
+- [Rust Redis with Axum and Fly.io](/redis/quickstarts/rust-axum): caching and rate limiting in a long-running server.
+- [Rate limiting algorithms](/redis/sdks/ratelimit-ts/algorithms): choose a limiter for your API.
+- [AWS Lambda with TypeScript](/redis/quickstarts/aws-lambda): the same counter with `@upstash/redis` and the AWS CDK.

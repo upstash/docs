@@ -1,0 +1,229 @@
+---
+title: "Rust Redis on Cloudflare Workers (workers-rs)"
+sidebarTitle: "Cloudflare Workers"
+description: "Use Redis from a Rust Cloudflare Worker: call the Upstash Redis REST API with fetch from workers-rs, run single commands and pipelines, then deploy with Wrangler."
+---
+
+<Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
+</Tip>
+
+[workers-rs](https://github.com/cloudflare/workers-rs) compiles Rust to
+WebAssembly and runs it on Cloudflare Workers. A Worker can't keep the kind of
+long-lived TCP connection that Rust Redis clients such as redis-rs expect, so
+this quickstart talks to Upstash Redis through the
+[REST API](/redis/features/restapi) instead: every Redis command is one HTTPS
+request made with the Workers `fetch` API. No Redis crate is needed, only
+`worker` and `serde_json`.
+
+## Why use the REST API from a Rust Worker?
+
+- Every request is independent, so there are no connections to open, pool or
+  close, and no limit on how many Worker instances call Redis at once.
+- `fetch` is built into the Workers runtime, so the Wasm binary stays small.
+- The same request format works from any HTTP client: send the command as a
+  JSON array, for example `["SET", "foo", "bar"]`.
+
+For long-running servers, a TCP client is the better fit. See
+[Rust Redis with Axum and Fly.io](/redis/quickstarts/rust-axum).
+
+### Prerequisites
+
+- [Rust](https://rustup.rs) with the WebAssembly target:
+  `rustup target add wasm32-unknown-unknown`
+- [Node.js](https://nodejs.org), to run Wrangler with `npx`
+
+### Database Setup
+
+Create a Redis database using the [Upstash Console](https://console.upstash.com)
+or [Upstash CLI](https://github.com/upstash/cli). On the database page, copy
+`UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST API**
+section.
+
+### Project Setup
+
+Create a library crate:
+
+```shell
+cargo new --lib upstash-redis-worker && cd upstash-redis-worker
+```
+
+Replace `Cargo.toml`:
+
+```toml Cargo.toml
+[package]
+name = "upstash-redis-worker"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = "0.9"
+serde_json = "1"
+```
+
+Add `wrangler.toml` next to it. The build command compiles the crate to Wasm
+with `worker-build`:
+
+```toml wrangler.toml
+name = "upstash-redis-worker"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+
+[build]
+command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
+```
+
+<Note>
+  You can also start from a template with
+  `cargo generate cloudflare/workers-rs` and copy the code below into its
+  `src/lib.rs`.
+</Note>
+
+## How do I call Upstash Redis from workers-rs?
+
+Replace `src/lib.rs`:
+
+```rust src/lib.rs
+use serde_json::{Value, json};
+use worker::*;
+
+/// A small client for the Upstash Redis REST API.
+struct UpstashRedis {
+    url: String,
+    token: String,
+}
+
+impl UpstashRedis {
+    fn from_env(env: &Env) -> Result<Self> {
+        Ok(Self {
+            url: env.secret("UPSTASH_REDIS_REST_URL")?.to_string(),
+            token: env.secret("UPSTASH_REDIS_REST_TOKEN")?.to_string(),
+        })
+    }
+
+    async fn send(&self, path: &str, body: &Value) -> Result<Value> {
+        let headers = Headers::new();
+        headers.set("Authorization", &format!("Bearer {}", self.token))?;
+
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(body.to_string().into()));
+
+        let request = Request::new_with_init(&format!("{}{path}", self.url), &init)?;
+        Fetch::Request(request).send().await?.json().await
+    }
+
+    /// Runs one command, e.g. `["INCR", "counter"]`.
+    async fn command(&self, command: Value) -> Result<Value> {
+        reply_result(self.send("", &command).await?)
+    }
+
+    /// Runs several commands in one HTTP request.
+    async fn pipeline(&self, commands: Value) -> Result<Vec<Value>> {
+        match self.send("/pipeline", &commands).await? {
+            Value::Array(replies) => replies.into_iter().map(reply_result).collect(),
+            other => Err(reply_result(other)
+                .err()
+                .unwrap_or_else(|| Error::RustError("unexpected pipeline response".into()))),
+        }
+    }
+}
+
+/// Turns `{"result": ...}` into Ok and `{"error": "..."}` into Err.
+fn reply_result(reply: Value) -> Result<Value> {
+    if let Some(error) = reply.get("error").and_then(Value::as_str) {
+        return Err(Error::RustError(error.to_string()));
+    }
+    Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+}
+
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let redis = UpstashRedis::from_env(&env)?;
+
+    match req.path().as_str() {
+        "/" => {
+            let count = redis.command(json!(["INCR", "counter"])).await?;
+            Response::from_json(&json!({ "count": count }))
+        }
+        "/pipeline" => {
+            let replies = redis
+                .pipeline(json!([
+                    ["SET", "greeting", "hello", "EX", 60],
+                    ["GET", "greeting"],
+                    ["TTL", "greeting"]
+                ]))
+                .await?;
+            Response::from_json(&replies)
+        }
+        _ => Response::error("Not found", 404),
+    }
+}
+```
+
+`command` posts a JSON array to the database URL and returns the `result`
+field of the reply. Redis errors come back as `{"error": "..."}` and turn into
+an `Err`.
+
+## How do I send several Redis commands in one request?
+
+`pipeline` posts an array of commands to the `/pipeline` endpoint. Upstash runs
+them in order and returns one reply per command, so `/pipeline` above costs one
+round trip for three commands. The commands are not atomic: other clients'
+commands can run between them. For an atomic batch, post the same array to
+`/multi-exec` instead. See [Pipelining](/redis/features/restapi#pipelining) and
+[Transactions](/redis/features/restapi#transactions).
+
+## Run Locally
+
+Put the credentials in `.dev.vars`, which Wrangler loads for local
+development:
+
+```shell .dev.vars
+UPSTASH_REDIS_REST_URL="https://YOUR_ENDPOINT.upstash.io"
+UPSTASH_REDIS_REST_TOKEN="YOUR_TOKEN"
+```
+
+Start the Worker. The first run installs `worker-build` and compiles the
+crate, which takes a few minutes:
+
+```shell
+npx wrangler dev
+```
+
+```shell
+curl http://localhost:8787/
+# {"count":1}
+
+curl http://localhost:8787/pipeline
+# ["OK","hello",60]
+```
+
+Add `.dev.vars` to your `.gitignore` so the token is not committed.
+
+## Deploy
+
+Store the credentials as Worker secrets. Each command prompts for the value:
+
+```shell
+npx wrangler secret put UPSTASH_REDIS_REST_URL
+npx wrangler secret put UPSTASH_REDIS_REST_TOKEN
+```
+
+Deploy the Worker:
+
+```shell
+npx wrangler deploy
+```
+
+## Next steps
+
+- [REST API](/redis/features/restapi): URL formats, response encodings, pipelines and transactions.
+- [Rate limiting algorithms](/redis/sdks/ratelimit-ts/algorithms): the fixed
+  window limiter from the [Axum quickstart](/redis/quickstarts/rust-axum#how-do-i-rate-limit-an-axum-route-with-redis)
+  works over REST too, by posting `INCR` and `EXPIRE ... NX` to `/multi-exec`.
+- [Cloudflare Workers with TypeScript](/redis/quickstarts/cloudflareworkers): the same setup with the `@upstash/redis` SDK.
