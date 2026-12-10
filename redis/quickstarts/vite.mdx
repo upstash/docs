@@ -1,0 +1,383 @@
+---
+title: Upstash Redis with Vite
+sidebarTitle: "Vite"
+description: "Use Upstash Redis in a Vite app (React, Vue, Svelte) without exposing your token: call Redis from an Express or Hono server, a Cloudflare Worker with the Cloudflare Vite plugin, or Vercel and Netlify functions."
+---
+
+<Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
+</Tip>
+
+Vite builds the frontend of your app. Everything under `src/` runs in the
+visitor's browser, so a Redis token there is a token anyone can read. Redis
+calls belong in server code that runs next to the Vite app: an API server, a
+Worker or a serverless function. The browser calls your API, and the API talks
+to Redis.
+
+This page builds the same `/api/views` page-view counter in each of these
+places. Pick the one that matches how you deploy.
+
+## Can I use Redis directly in a Vite app?
+
+No, not from the browser. Code in a Vite SPA is bundled and shipped to every
+visitor, and any variable with the `VITE_` prefix is written into that bundle
+as plain text. Anyone with your Upstash REST token can read and write your whole
+database. Keep the token in a server-side environment variable without the
+`VITE_` prefix and call Redis from one of these:
+
+| Where the Redis code runs | Good fit when |
+| --- | --- |
+| [Express or Hono server](#vite-with-an-express-or-hono-server) | You run a Node.js server next to Vite, or deploy to a container or VPS |
+| [Cloudflare Worker](#vite-with-the-cloudflare-vite-plugin) | You deploy the SPA and the API to Cloudflare Workers |
+| [Vercel or Netlify functions](#vite-with-vercel-or-netlify-functions) | You host the static Vite build on Vercel or Netlify |
+
+Vite SSR frameworks such as Vike, TanStack Start or React Router also run
+server code. Call Redis from their server-only files (loaders, server
+functions, API routes) the same way.
+
+## Database Setup
+
+Create a Redis database using the [Upstash Console](https://console.upstash.com)
+or [Upstash CLI](https://github.com/upstash/cli). On the database page, open the
+**Connect** section and copy `UPSTASH_REDIS_REST_URL` and
+`UPSTASH_REDIS_REST_TOKEN`.
+
+All examples below use [`@upstash/redis`](/redis/sdks/ts/overview), which talks
+to Redis over HTTP. It works the same on Node.js, Workers and serverless
+functions, with no connection to manage.
+
+Create a Vite app if you don't have one yet. The examples use React, but the
+server code is the same for Vue, Svelte, Solid or plain TypeScript:
+
+```shell
+npm create vite@latest vite-upstash -- --template react-ts
+cd vite-upstash
+npm install
+```
+
+## Vite with an Express or Hono server
+
+A small Node.js server runs your API, and the Vite dev server forwards `/api`
+requests to it. This is the layout of many full-stack Vite templates.
+
+Install the SDK, your server framework and `tsx` to run TypeScript:
+
+<CodeGroup>
+
+```shell Express
+npm install @upstash/redis express
+npm install -D tsx @types/express concurrently
+```
+
+```shell Hono
+npm install @upstash/redis hono @hono/node-server
+npm install -D tsx concurrently
+```
+
+</CodeGroup>
+
+Put the credentials in a `.env` file at the project root. Don't add the `VITE_`
+prefix: Vite only exposes `VITE_` variables to the browser, so these stay on the
+server.
+
+```shell .env
+UPSTASH_REDIS_REST_URL="YOUR_REST_URL"
+UPSTASH_REDIS_REST_TOKEN="YOUR_REST_TOKEN"
+```
+
+Add `.env` to your `.gitignore` so the token is not committed.
+
+Create the server in `server/index.ts`. `Redis.fromEnv()` reads the two
+variables from `process.env`:
+
+<CodeGroup>
+
+```ts Express
+import express from "express";
+import { Redis } from "@upstash/redis";
+
+const app = express();
+const redis = Redis.fromEnv();
+
+app.get("/api/views", async (_req, res) => {
+  const views = await redis.incr("views");
+  res.json({ views });
+});
+
+app.listen(3001, () => {
+  console.log("API listening on http://localhost:3001");
+});
+```
+
+```ts Hono
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
+import { Redis } from "@upstash/redis";
+
+const app = new Hono();
+const redis = Redis.fromEnv();
+
+app.get("/api/views", async (c) => {
+  const views = await redis.incr("views");
+  return c.json({ views });
+});
+
+serve({ fetch: app.fetch, port: 3001 }, (info) => {
+  console.log(`API listening on http://localhost:${info.port}`);
+});
+```
+
+</CodeGroup>
+
+Forward `/api` requests from the Vite dev server to the API server in
+`vite.config.ts`:
+
+```ts vite.config.ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    proxy: {
+      "/api": "http://localhost:3001",
+    },
+  },
+});
+```
+
+Call the API from your component. The browser only sees `/api/views`, never
+the token:
+
+```tsx src/App.tsx
+import { useEffect, useState } from "react";
+
+export default function App() {
+  const [views, setViews] = useState<number | null>(null);
+
+  useEffect(() => {
+    fetch("/api/views")
+      .then((res) => res.json())
+      .then((data) => setViews(data.views));
+  }, []);
+
+  return <h1>{views === null ? "Loading..." : `${views} views`}</h1>;
+}
+```
+
+Run Vite and the API server together. `tsx` loads `.env` with `--env-file`:
+
+```shell
+npm pkg set scripts.dev="concurrently \"vite\" \"tsx watch --env-file=.env server/index.ts\""
+npm run dev
+```
+
+Open [http://localhost:5173](http://localhost:5173). The counter goes up on every
+page load:
+
+```shell
+curl http://localhost:5173/api/views
+# {"views":1}
+```
+
+In production, the Vite proxy is gone. Either serve the built `dist/` folder
+from the same server (for example with `express.static("dist")`) or deploy the
+API to its own host and set `UPSTASH_REDIS_REST_URL` and
+`UPSTASH_REDIS_REST_TOKEN` there. See the [Express quickstart](/redis/quickstarts/express)
+for hosts such as Render, Railway and Fly.io.
+
+## Vite with the Cloudflare Vite plugin
+
+The [Cloudflare Vite plugin](https://developers.cloudflare.com/workers/vite-plugin/)
+runs a Worker next to your Vite app during `vite dev` and deploys both to
+Cloudflare. The Worker serves your API, and Cloudflare serves the SPA's static
+files.
+
+Install the plugin and the SDK:
+
+```shell
+npm install @upstash/redis
+npm install -D @cloudflare/vite-plugin
+```
+
+Add the plugin after your framework plugin in `vite.config.ts`:
+
+```ts vite.config.ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import { cloudflare } from "@cloudflare/vite-plugin";
+
+export default defineConfig({
+  plugins: [react(), cloudflare()],
+});
+```
+
+Describe the Worker in `cloudflare.config.ts`. The two Redis credentials are
+declared as secrets, and `single-page-application` mode serves `index.html` for
+client-side routes:
+
+```ts cloudflare.config.ts
+import { bindings, defineConfig } from "cf/config";
+
+export default defineConfig({
+  worker: {
+    name: "vite-upstash",
+    compatibilityDate: "2026-12-01",
+    entrypoint: "./worker/index.ts",
+    assets: {
+      notFoundHandling: "single-page-application",
+    },
+    env: {
+      UPSTASH_REDIS_REST_URL: bindings.secret(),
+      UPSTASH_REDIS_REST_TOKEN: bindings.secret(),
+    },
+  },
+});
+```
+
+<Note>
+  Version 1 of the plugin reads a `wrangler.jsonc` file instead, with `main`
+  pointing to the Worker and `assets.not_found_handling` set to
+  `single-page-application`. The Worker code below is the same for both.
+  `npx cf migrate` converts an existing `wrangler.jsonc`.
+</Note>
+
+Create the Worker in `worker/index.ts`. On Workers, the credentials come from
+`env`, so pass it to `Redis.fromEnv`:
+
+```ts worker/index.ts
+import { Redis } from "@upstash/redis/cloudflare";
+
+interface Env {
+  UPSTASH_REDIS_REST_URL: string;
+  UPSTASH_REDIS_REST_TOKEN: string;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/api/views") {
+      const redis = Redis.fromEnv(env);
+      const views = await redis.incr("views");
+      return Response.json({ views });
+    }
+
+    return new Response(null, { status: 404 });
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+For local development, put the credentials in `.dev.vars`. The plugin loads this
+file for the Worker, and it never reaches the browser:
+
+```shell .dev.vars
+UPSTASH_REDIS_REST_URL="YOUR_REST_URL"
+UPSTASH_REDIS_REST_TOKEN="YOUR_REST_TOKEN"
+```
+
+Add `.dev.vars` to your `.gitignore`. The same `src/App.tsx` from the previous
+section works here without a proxy, because the Worker and the SPA share one
+origin. Start it with `npm run dev`.
+
+Before you deploy, add both values as secrets to the Worker in the Cloudflare
+dashboard (**Settings > Variables and Secrets**). See
+[Cloudflare Workers secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+for other ways to set them, and the [Cloudflare Workers quickstart](/redis/quickstarts/cloudflareworkers)
+for a Worker without Vite.
+
+## Vite with Vercel or Netlify functions
+
+When you host the static Vite build on Vercel or Netlify, put the Redis code in
+a function. The platform serves your SPA and runs the function on the same
+domain, so the browser can call `/api/views`.
+
+```shell
+npm install @upstash/redis
+```
+
+<Tabs>
+<Tab title="Vercel">
+
+Create `api/views.ts` in the project root (next to `src/`, not inside it).
+Vercel turns each file in `api/` into a function:
+
+```ts api/views.ts
+import { Redis } from "@upstash/redis";
+
+const redis = Redis.fromEnv();
+
+export default {
+  async fetch() {
+    const views = await redis.incr("views");
+    return Response.json({ views });
+  },
+};
+```
+
+Add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` in your Vercel
+project under **Settings > Environment Variables**, or install Upstash from the
+[Vercel Marketplace](/redis/howto/vercelintegration). `Redis.fromEnv()` also
+reads the `KV_REST_API_URL` and `KV_REST_API_TOKEN` variables that the
+Marketplace integration sets.
+
+Run `vercel dev` to start Vite and the function together, then `vercel deploy`.
+See [Vercel Functions](/redis/quickstarts/vercel-functions-app-router) for more.
+
+</Tab>
+<Tab title="Netlify">
+
+Create `netlify/functions/views.mts`. The `config.path` maps the function to
+`/api/views`:
+
+```ts netlify/functions/views.mts
+import type { Config } from "@netlify/functions";
+import { Redis } from "@upstash/redis";
+
+const redis = Redis.fromEnv();
+
+export default async () => {
+  const views = await redis.incr("views");
+  return Response.json({ views });
+};
+
+export const config: Config = { path: "/api/views" };
+```
+
+Install the types with `npm install -D @netlify/functions`. Add
+`UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` under **Project
+configuration > Environment variables**. Don't set them in `netlify.toml`,
+because functions can't read variables from that file.
+
+Run `netlify dev` to start Vite and the function together, then
+`netlify deploy`. See the [Netlify quickstart](/redis/quickstarts/netlify) for
+more.
+
+</Tab>
+</Tabs>
+
+## Should I use the REST client or a TCP client with Vite?
+
+Use `@upstash/redis` (REST) for Workers, Vercel and Netlify functions. They
+start and stop often, and an HTTP request per command needs no connection setup.
+On a long-running Node.js server, both work: `@upstash/redis` keeps the code the
+same everywhere, and a TCP client such as `ioredis` with the `rediss://`
+connection string has lower latency per command. See
+[Connect Your Client](/redis/howto/connect-client) for both options.
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Rate limit a Vite app" icon="gauge" href="/redis/sdks/ratelimit-ts/vite">
+    Protect an API route of your Vite app, such as an AI chat endpoint.
+  </Card>
+  <Card title="@upstash/redis SDK" icon="code" href="/redis/sdks/ts/overview">
+    Commands, pipelines and auto-serialization.
+  </Card>
+  <Card title="Express" icon="server" href="/redis/quickstarts/express">
+    Deploy an Express server with Redis to any host.
+  </Card>
+  <Card title="Cloudflare Workers" icon="cloud" href="/redis/quickstarts/cloudflareworkers">
+    Use Redis in a Worker without Vite.
+  </Card>
+</CardGroup>

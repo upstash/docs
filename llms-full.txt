@@ -92849,6 +92849,7 @@ We believe that Upstash is the best storage for your Lambda Functions because:
 - [Upstash Redis with Vercel Functions (App Router)](https://upstash.com/docs/redis/quickstarts/vercel-functions-app-router.md): Connect Vercel Functions in a Next.js App Router project to Upstash Redis with @upstash/redis, then deploy the counter example to Vercel.
 - [Upstash Redis with Vercel Functions (Pages Router)](https://upstash.com/docs/redis/quickstarts/vercel-functions-pages-router.md): Connect Vercel Functions in a Next.js Pages Router project to Upstash Redis with @upstash/redis, then deploy the counter example to Vercel.
 - [Upstash Redis with the Vercel Python Runtime](https://upstash.com/docs/redis/quickstarts/vercel-python-runtime.md): Use Upstash Redis from the Vercel Python runtime with upstash-redis, using a Django counter app that you can adapt to Flask or FastAPI.
+- [Upstash Redis with Vite](https://upstash.com/docs/redis/quickstarts/vite.md): Use Upstash Redis in a Vite app (React, Vue, Svelte) without exposing your token: call Redis from an Express or Hono server, a Cloudflare Worker with the Cloudflare Vite plugin, or Vercel and Netlify functions.
 
 # Agent Analytics
 Source: https://upstash.com/docs/redis/sdks/agent-analytics
@@ -100641,6 +100642,315 @@ been automatically blocked.
 If you prefer to disable the Auto IP Deny List feature while still
 using the deny lists, you can do so via the [Ratelimit dashboard on
 the Upstash Console](https://console.upstash.com/ratelimit).
+
+# Rate Limiting a Vite App
+Source: https://upstash.com/docs/redis/sdks/ratelimit-ts/vite
+
+A Vite app has no server of its own, so its API routes live in an Express or
+Hono server, a Cloudflare Worker or a serverless function. These routes are
+public: anyone can call `/api/chat` in a loop, and every call to an LLM or a
+paid API costs you money. `@upstash/ratelimit` keeps a counter per visitor in
+Upstash Redis and tells your route when to stop.
+
+This guide limits an AI chat endpoint to 5 requests per minute per IP address
+and shows the limit in a React component.
+
+<Note>
+  Rate limiting only works on the server. A limit in browser code is easy to
+  skip, and the Redis token can't be in the browser anyway. See
+  [Upstash Redis with Vite](/docs/redis/quickstarts/vite) for where server code goes
+  in a Vite app.
+</Note>
+
+## Setup
+
+Create a Redis database in the [Upstash Console](https://console.upstash.com)
+and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the
+**Connect** section. Put them in `.env` (or `.dev.vars` for a Cloudflare
+Worker) without the `VITE_` prefix, so Vite never adds them to the browser
+bundle:
+
+```shell .env
+UPSTASH_REDIS_REST_URL="YOUR_REST_URL"
+UPSTASH_REDIS_REST_TOKEN="YOUR_REST_TOKEN"
+```
+
+Install the SDKs:
+
+```shell
+npm install @upstash/ratelimit @upstash/redis
+```
+
+## How do I rate limit an API route in a Vite app?
+
+Create one `Ratelimit` instance, call `ratelimit.limit(identifier)` at the top
+of the route and return `429 Too Many Requests` when `success` is `false`. The
+identifier decides who shares a limit: an IP address for anonymous visitors, a
+user ID once they sign in.
+
+<Tabs>
+<Tab title="Express">
+
+```ts server/index.ts
+import express from "express";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+const app = express();
+app.set("trust proxy", 1);
+app.use(express.json());
+
+const ratelimit = new Ratelimit({
+  redis: Redis.fromEnv(),
+  limiter: Ratelimit.slidingWindow(5, "60 s"),
+  prefix: "ratelimit:chat",
+});
+
+app.post("/api/chat", async (req, res) => {
+  const { success, limit, remaining, reset } = await ratelimit.limit(
+    req.ip ?? "anonymous",
+  );
+
+  res.set({
+    "X-RateLimit-Limit": String(limit),
+    "X-RateLimit-Remaining": String(remaining),
+    "X-RateLimit-Reset": String(reset),
+  });
+
+  if (!success) {
+    res.set("Retry-After", String(Math.ceil((reset - Date.now()) / 1000)));
+    return res.status(429).json({ error: "Too many requests" });
+  }
+
+  // Call your LLM or do the expensive work here
+  res.json({ reply: `You said: ${req.body.message}` });
+});
+
+app.listen(3001, () => {
+  console.log("API listening on http://localhost:3001");
+});
+```
+
+`trust proxy` makes `req.ip` the visitor's address when the app runs behind
+a load balancer or the Vite dev proxy. Set it to the number of proxies in front
+of your server.
+
+</Tab>
+<Tab title="Hono">
+
+```ts server/index.ts
+import { serve } from "@hono/node-server";
+import { getConnInfo } from "@hono/node-server/conninfo";
+import { Hono } from "hono";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+const app = new Hono();
+
+const ratelimit = new Ratelimit({
+  redis: Redis.fromEnv(),
+  limiter: Ratelimit.slidingWindow(5, "60 s"),
+  prefix: "ratelimit:chat",
+});
+
+app.post("/api/chat", async (c) => {
+  const ip = getConnInfo(c).remote.address ?? "anonymous";
+  const { success, limit, remaining, reset } = await ratelimit.limit(ip);
+
+  c.header("X-RateLimit-Limit", String(limit));
+  c.header("X-RateLimit-Remaining", String(remaining));
+  c.header("X-RateLimit-Reset", String(reset));
+
+  if (!success) {
+    c.header("Retry-After", String(Math.ceil((reset - Date.now()) / 1000)));
+    return c.json({ error: "Too many requests" }, 429);
+  }
+
+  const { message } = await c.req.json<{ message: string }>();
+  // Call your LLM or do the expensive work here
+  return c.json({ reply: `You said: ${message}` });
+});
+
+serve({ fetch: app.fetch, port: 3001 }, (info) => {
+  console.log(`API listening on http://localhost:${info.port}`);
+});
+```
+
+`getConnInfo` returns the address of the direct client. Behind a load balancer
+that is the proxy, so read the client IP from the header your host sets (for
+example `X-Forwarded-For`) instead.
+
+</Tab>
+<Tab title="Cloudflare Worker">
+
+With the [Cloudflare Vite plugin](/docs/redis/quickstarts/vite#vite-with-the-cloudflare-vite-plugin),
+the route lives in your Worker. Cloudflare puts the visitor's IP in the
+`CF-Connecting-IP` header:
+
+```ts worker/index.ts
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis/cloudflare";
+
+interface Env {
+  UPSTASH_REDIS_REST_URL: string;
+  UPSTASH_REDIS_REST_TOKEN: string;
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/api/chat" && request.method === "POST") {
+      const ratelimit = new Ratelimit({
+        redis: Redis.fromEnv(env),
+        limiter: Ratelimit.slidingWindow(5, "60 s"),
+        prefix: "ratelimit:chat",
+      });
+
+      const ip = request.headers.get("cf-connecting-ip") ?? "anonymous";
+      const { success, reset, pending } = await ratelimit.limit(ip);
+      ctx.waitUntil(pending);
+
+      if (!success) {
+        return Response.json(
+          { error: "Too many requests" },
+          {
+            status: 429,
+            headers: {
+              "Retry-After": String(Math.ceil((reset - Date.now()) / 1000)),
+            },
+          },
+        );
+      }
+
+      const { message } = await request.json<{ message: string }>();
+      // Call your LLM or do the expensive work here
+      return Response.json({ reply: `You said: ${message}` });
+    }
+
+    return new Response(null, { status: 404 });
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+`ctx.waitUntil(pending)` lets background work, such as analytics, finish after
+the response is sent. See [Serverless Environments](/docs/redis/sdks/ratelimit-ts/gettingstarted#serverless-environments).
+
+</Tab>
+</Tabs>
+
+For the Express and Hono servers, forward `/api` to port 3001 in
+`vite.config.ts` during development:
+
+```ts vite.config.ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    proxy: {
+      "/api": "http://localhost:3001",
+    },
+  },
+});
+```
+
+Send six requests in a row. The sixth one is blocked until the window moves on:
+
+```shell
+for i in 1 2 3 4 5 6; do
+  curl -s -o /dev/null -w "%{http_code}\n" -X POST \
+    -H "Content-Type: application/json" -d '{"message":"hi"}' \
+    http://localhost:5173/api/chat
+done
+# 200
+# 200
+# 200
+# 200
+# 200
+# 429
+```
+
+## How do I show the rate limit in a Vite React app?
+
+Check for status `429` and read `Retry-After` to tell the visitor how long to
+wait:
+
+```tsx src/Chat.tsx
+import { useState } from "react";
+
+export default function Chat() {
+  const [reply, setReply] = useState("");
+  const [error, setError] = useState("");
+
+  async function send(message: string) {
+    setError("");
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message }),
+    });
+
+    if (res.status === 429) {
+      const seconds = res.headers.get("Retry-After");
+      setError(`Too many messages. Try again in ${seconds} seconds.`);
+      return;
+    }
+
+    const data = await res.json();
+    setReply(data.reply);
+  }
+
+  return (
+    <div>
+      <button onClick={() => send("Hello")}>Send</button>
+      {error && <p>{error}</p>}
+      {reply && <p>{reply}</p>}
+    </div>
+  );
+}
+```
+
+## Which identifier should I rate limit by?
+
+Use the most specific identifier you have:
+
+* **IP address** for visitors who are not signed in. Many people can share one
+  IP (an office, a mobile network), so keep IP limits generous.
+* **User ID** after sign-in, read from your session or auth token on the
+  server. Never trust an ID the browser sends in the request body.
+* **API key** for public APIs, so each customer gets their own quota.
+
+You can combine them: one limiter keyed by IP in front of sign-in, and a
+second, stricter one keyed by user ID on expensive routes. Give each limiter its
+own `prefix` so their counters don't mix.
+
+## Choosing a limit for AI endpoints
+
+LLM calls cost per token, so a request count alone may not be enough. Use the
+`rate` option to subtract more than one unit per request, for example the
+number of tokens in the prompt, and a token bucket to allow short bursts:
+
+```ts
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+const tokenLimit = new Ratelimit({
+  redis: Redis.fromEnv(),
+  // 20,000 tokens per hour, refilled continuously
+  limiter: Ratelimit.tokenBucket(20_000, "1 h", 20_000),
+  prefix: "ratelimit:tokens",
+});
+
+const promptTokens = 1200; // count the prompt's tokens before calling the LLM
+const { success } = await tokenLimit.limit("user_123", { rate: promptTokens });
+```
+
+See [Algorithms](/docs/redis/sdks/ratelimit-ts/algorithms) for how each limiter
+counts, [Features](/docs/redis/sdks/ratelimit-ts/features) for caching, deny lists
+and analytics, and [Costs](/docs/redis/sdks/ratelimit-ts/costs) for how many Redis
+commands each call uses.
 
 # Realtime
 Source: https://upstash.com/docs/redis/sdks/realtime
