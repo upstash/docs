@@ -3521,7 +3521,7 @@ Anything else is refused with `invalid_input` before a request is made. Pass one
 
 A checksum covers the whole object, so, like the conditional writes, it is single-PUT only: the body goes up as one request whatever its size, up to about 5 GiB. Combining it with multipart forced on is refused with `invalid_input`. It works with every other option, including the conditional writes, which storage checks first.
 
-Storage keeps a SHA-256 or SHA-1 with the object, and `info` and `get` hand it back as hex in `sha256` or `sha1`. It keeps no MD5, but for an object written in one request the etag already is the MD5.
+Storage keeps a SHA-256 or SHA-1 with the object, and `info` and `get` hand it back as hex in `sha256` or `sha1`. It keeps no MD5, but for an object written in one request the etag already is the MD5. A `copy` or `move` that passes any option rewrites the object's headers, and the digest is not carried over.
 
 Only the TypeScript SDK takes a checksum.
 
@@ -7917,10 +7917,11 @@ interface UploadedPart {
 const upload = await bucket.multipart("videos/talk.mp4", { contentType: "video/mp4" })
 await upload.uploadPart(1, firstChunk)
 
-// In a later request:
+// In a later job:
 const again = await bucket.multipart("videos/talk.mp4", savedUploadId)
 await again.uploadPart(2, lastChunk)
-const blob = await again.complete(await again.parts())
+const parts = await again.parts() // keep this list: a retried complete needs it
+const blob = await again.complete(parts)
 ```
 
 | `StartMultipartOptions` | Type | Description |
@@ -9909,21 +9910,22 @@ const part = await again.uploadPart(1, chunk) // chunk: bytes, a Blob, or a stre
 // { partNumber: 1, etag: '"9f3c..."' }
 
 // 3. Finish: join the parts into one file.
-const blob = await again.complete(await again.parts())
+const parts = await again.parts() // keep this list: a retried complete needs it
+const blob = await again.complete(parts)
 ```
 
 `put` already sends a large body in parts for you, in one call. Use `multipart` when the pieces arrive separately: a job that runs over several invocations, an upload that has to survive a crash and carry on where it stopped, or a CLI or browser that sends a big file one chunk at a time. TypeScript only.
 
 A part sent through your own route has to fit in one request body, and parts are at least 5 MiB. Vercel Functions refuse bodies over 4.5 MB, so there let the client send each part straight to storage with a [signed part URL](#signed-part-urls) instead. Cloudflare Workers accept 100 MB bodies on every plan.
 
-`bucket.multipart(path, options)` starts an upload and answers with a handle. `bucket.multipart(path, uploadId)` gets the same handle back in a later request, without a network call; a wrong or finished id fails at the first call that uses it, with `not_found`. The handle has:
+`bucket.multipart(path, options)` starts an upload and answers with a handle. `bucket.multipart(path, uploadId)` gets the same handle back in a later request, without a network call; a wrong or finished id fails with `not_found` at the first `uploadPart` or `parts` that uses it. The handle has:
 
 | Member | What it does |
 | --- | --- |
 | `path`, `uploadId` | Which upload this is. Store the id to carry on later. |
 | `uploadPart(n, body, { size? })` | Sends part `n`, from 1 to 10000, and answers `{ partNumber, etag }`. Bodies are what `put` takes; a stream needs `size`. Sending a number again replaces that part. |
 | `parts()` | The parts that have landed so far, in order, each with its size. Useful after a crash, to see what is left to send. |
-| `complete(parts, { allowOverwrite?, ifUnchanged? })` | Joins the parts into the file, in part-number order, and answers its record. Calling it again with the same parts after the first answer was lost answers the same record. |
+| `complete(parts, { allowOverwrite?, ifUnchanged? })` | Joins the parts into the file, in part-number order, and answers its record. Calling it again with the same parts list after the first answer was lost answers the same record; `parts()` cannot rebuild that list once the upload is complete, so keep it. |
 | `abort()` | Throws the upload and its parts away. |
 
 The start options are how the finished file is stored: `contentType`, `cache`, `metadata`, `downloadAs`, `encoding` and `language`, the same as on [`put`](/docs/blob/bucket/writing#put).
