@@ -23,8 +23,8 @@ project in the [`@upstash/redis` examples](https://github.com/upstash/redis-js/t
 ## Can I use Redis directly in a Vite app?
 
 No, not from the browser. Code in a Vite SPA is bundled and shipped to every
-visitor, and any variable with the `VITE_` prefix is written into that bundle
-as plain text. Anyone with your Upstash REST token can read and write your whole
+visitor, and every `VITE_` variable your code reads through `import.meta.env`
+is written into that bundle as plain text. Anyone with your Upstash REST token can read and write your whole
 database. Keep the token in a server-side environment variable without the
 `VITE_` prefix and call Redis from one of these:
 
@@ -168,19 +168,29 @@ export default function App() {
 }
 ```
 
-Run Vite and the API server together. `tsx` loads `.env` with `--env-file`:
+Run Vite and the API server together. Replace the `dev` script in
+`package.json`; `tsx` passes `--env-file` to Node, which loads `.env`:
+
+```json package.json
+{
+  "scripts": {
+    "dev": "concurrently \"vite\" \"tsx watch --env-file=.env server/index.ts\""
+  }
+}
+```
 
 ```shell
-npm pkg set scripts.dev="concurrently \"vite\" \"tsx watch --env-file=.env server/index.ts\""
 npm run dev
 ```
 
 Open [http://localhost:5173](http://localhost:5173). The counter goes up on every
-page load:
+page load. In development it goes up by 2, because React's `StrictMode` runs
+effects twice; a production build counts each load once. You can also call the
+API directly:
 
 ```shell
 curl http://localhost:5173/api/views
-# {"views":1}
+# {"views":3}
 ```
 
 In production, the Vite proxy is gone. Either serve the built `dist/` folder
@@ -217,8 +227,10 @@ export default defineConfig({
 ```
 
 Describe the Worker in `cloudflare.config.ts`. The two Redis credentials are
-declared as secrets, and `single-page-application` mode serves `index.html` for
-client-side routes:
+declared as secrets, `single-page-application` mode serves `index.html` for
+client-side routes, and `runWorkerFirst` sends every `/api/*` request to the
+Worker. Without it, a browser that opens `/api/views` in the address bar gets
+the SPA instead of the API, because navigation requests go to `index.html`:
 
 ```ts cloudflare.config.ts
 import { bindings, defineConfig } from "cf/config";
@@ -230,6 +242,7 @@ export default defineConfig({
     entrypoint: "./worker/index.ts",
     assets: {
       notFoundHandling: "single-page-application",
+      runWorkerFirst: ["/api/*"],
     },
     env: {
       UPSTASH_REDIS_REST_URL: bindings.secret(),
@@ -241,8 +254,9 @@ export default defineConfig({
 
 <Note>
   Version 1 of the plugin reads a `wrangler.jsonc` file instead, with `main`
-  pointing to the Worker and `assets.not_found_handling` set to
-  `single-page-application`. The Worker code below is the same for both.
+  pointing to the Worker, `assets.not_found_handling` set to
+  `single-page-application` and `assets.run_worker_first` set to `["/api/*"]`.
+  The Worker code below is the same for both.
   `npx cf migrate` converts an existing `wrangler.jsonc`.
 </Note>
 
@@ -272,6 +286,33 @@ export default {
 } satisfies ExportedHandler<Env>;
 ```
 
+The Vite template's TypeScript config only covers `src/`, so the editor doesn't
+know the Workers types such as `ExportedHandler`. Generate them from
+`cloudflare.config.ts` (run it again after you change that file):
+
+```shell
+npx cf workers types
+```
+
+This writes `.cloudflare/types/index.d.ts`. Give the Worker its own
+`worker/tsconfig.json` that includes it:
+
+```json worker/tsconfig.json
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["ES2023"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "types": [],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["./**/*.ts", "../.cloudflare/types/index.d.ts"]
+}
+```
+
 For local development, put the credentials in `.dev.vars`. The plugin loads this
 file for the Worker, and it never reaches the browser:
 
@@ -280,14 +321,22 @@ UPSTASH_REDIS_REST_URL="YOUR_REST_URL"
 UPSTASH_REDIS_REST_TOKEN="YOUR_REST_TOKEN"
 ```
 
-Add `.dev.vars` to your `.gitignore`. The same `src/App.tsx` from the previous
-section works here without a proxy, because the Worker and the SPA share one
-origin. Start it with `npm run dev`.
+Add `.dev.vars` and `.cloudflare/` (generated types, build output and local
+state) to your `.gitignore`. The same `src/App.tsx` from the previous section
+works here without a proxy, because the Worker and the SPA share one origin.
+Start it with `npm run dev`.
 
-Deploy with `npx cf deploy`, then add both values as secrets to the Worker in
-the Cloudflare dashboard (**Settings > Variables and Secrets**). See
-[Cloudflare Workers secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
-for other ways to set them, and the [Cloudflare Workers quickstart](/redis/quickstarts/cloudflareworkers)
+To deploy, put the production credentials in a file that is also in
+`.gitignore`, for example `.prod.vars` in the same format as `.dev.vars`, and
+upload them as secrets with the deploy, so the Worker never runs without them:
+
+```shell
+npx cf deploy --secrets-file .prod.vars
+```
+
+You can also manage them in the Cloudflare dashboard under **Settings >
+Variables and Secrets**. See [Cloudflare Workers secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+for more, and the [Cloudflare Workers quickstart](/redis/quickstarts/cloudflareworkers)
 for a Worker without Vite.
 
 ## Vite with Vercel or Netlify functions
@@ -325,7 +374,9 @@ project under **Settings > Environment Variables**, or install Upstash from the
 reads the `KV_REST_API_URL` and `KV_REST_API_TOKEN` variables that the
 Marketplace integration sets.
 
-Run `vercel dev` to start Vite and the function together, then `vercel deploy`.
+Run `vercel dev` to start Vite and the function together. The first run asks
+you to link the folder to a Vercel project, and pulls that project's environment
+variables. Deploy to production with `vercel deploy --prod`.
 See [Vercel Functions](/redis/quickstarts/vercel-functions-app-router) for more.
 
 </Tab>
@@ -354,7 +405,7 @@ configuration > Environment variables**. Don't set them in `netlify.toml`,
 because functions can't read variables from that file.
 
 Run `netlify dev` to start Vite and the function together, then
-`netlify deploy`. See the [Netlify quickstart](/redis/quickstarts/netlify) for
+`netlify deploy --prod` to deploy to production. See the [Netlify quickstart](/redis/quickstarts/netlify) for
 more.
 
 </Tab>

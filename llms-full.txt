@@ -100679,11 +100679,34 @@ UPSTASH_REDIS_REST_URL="YOUR_REST_URL"
 UPSTASH_REDIS_REST_TOKEN="YOUR_REST_TOKEN"
 ```
 
-Install the SDKs:
+Install the SDKs and the server you use. For Express and Hono, `tsx` runs the
+TypeScript server and `concurrently` starts it next to Vite:
 
-```shell
-npm install @upstash/ratelimit @upstash/redis
+<CodeGroup>
+
+```shell Express
+npm install @upstash/ratelimit @upstash/redis express
+npm install -D tsx @types/express concurrently
 ```
+
+```shell Hono
+npm install @upstash/ratelimit @upstash/redis hono @hono/node-server
+npm install -D tsx concurrently
+```
+
+```shell Cloudflare Worker
+npm install @upstash/ratelimit @upstash/redis
+npm install -D @cloudflare/vite-plugin cf
+```
+
+</CodeGroup>
+
+For Express and Hono, add the `dev` script from the
+[Vite quickstart](/docs/redis/quickstarts/vite#vite-with-an-express-or-hono-server)
+so `npm run dev` starts Vite and `server/index.ts` together. For a Worker, set
+up the plugin and `cloudflare.config.ts` as in
+[Vite with the Cloudflare Vite plugin](/docs/redis/quickstarts/vite#vite-with-the-cloudflare-vite-plugin);
+`npm run dev` then runs both.
 
 ## How do I rate limit an API route in a Vite app?
 
@@ -100701,7 +100724,6 @@ import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 
 const app = express();
-app.set("trust proxy", 1);
 app.use(express.json());
 
 const ratelimit = new Ratelimit({
@@ -100735,9 +100757,16 @@ app.listen(3001, () => {
 });
 ```
 
-`trust proxy` makes `req.ip` the visitor's address when the app runs behind
-a load balancer or the Vite dev proxy. Set it to the number of proxies in front
-of your server.
+<Warning>
+  `req.ip` is the address of whoever opened the connection. Behind a load
+  balancer or reverse proxy that you control, that is the proxy, so add
+  `app.set("trust proxy", 1)` (the number of proxies in front of your server)
+  to read the visitor's address from `X-Forwarded-For`. Leave it unset when
+  Node is exposed directly: otherwise any client can send its own
+  `X-Forwarded-For`, pick its own IP and skip the limit. The runnable examples
+  read this number from a `TRUST_PROXY` environment variable and leave it off
+  by default.
+</Warning>
 
 </Tab>
 <Tab title="Hono">
@@ -100780,9 +100809,14 @@ serve({ fetch: app.fetch, port: 3001 }, (info) => {
 });
 ```
 
-`getConnInfo` returns the address of the direct client. Behind a load balancer
-that is the proxy, so read the client IP from the header your host sets (for
-example `X-Forwarded-For`) instead.
+<Warning>
+  `getConnInfo` returns the address of whoever opened the connection. Behind a
+  load balancer or reverse proxy that is the proxy, and every visitor shares one
+  limit, so read the client IP from the header your platform sets (for example
+  the last proxy-added entry of `X-Forwarded-For`). Only trust that header when
+  a proxy you control sets it: if Node is exposed directly, any client can send
+  its own `X-Forwarded-For`, pick its own IP and skip the limit.
+</Warning>
 
 </Tab>
 <Tab title="Cloudflare Worker">
@@ -100812,24 +100846,30 @@ export default {
       });
 
       const ip = request.headers.get("cf-connecting-ip") ?? "anonymous";
-      const { success, reset, pending } = await ratelimit.limit(ip);
+      const { success, limit, remaining, reset, pending } =
+        await ratelimit.limit(ip);
       ctx.waitUntil(pending);
 
+      const headers = new Headers({
+        "X-RateLimit-Limit": String(limit),
+        "X-RateLimit-Remaining": String(remaining),
+        "X-RateLimit-Reset": String(reset),
+      });
+
       if (!success) {
+        headers.set(
+          "Retry-After",
+          String(Math.ceil((reset - Date.now()) / 1000)),
+        );
         return Response.json(
           { error: "Too many requests" },
-          {
-            status: 429,
-            headers: {
-              "Retry-After": String(Math.ceil((reset - Date.now()) / 1000)),
-            },
-          },
+          { status: 429, headers },
         );
       }
 
       const { message } = await request.json<{ message: string }>();
       // Call your LLM or do the expensive work here
-      return Response.json({ reply: `You said: ${message}` });
+      return Response.json({ reply: `You said: ${message}` }, { headers });
     }
 
     return new Response(null, { status: 404 });
@@ -100860,7 +100900,8 @@ export default defineConfig({
 });
 ```
 
-Send six requests in a row. The sixth one is blocked until the window moves on:
+Start the app with `npm run dev` and send six requests in a row. The sixth one
+is blocked:
 
 ```shell
 for i in 1 2 3 4 5 6; do
@@ -100878,8 +100919,11 @@ done
 
 ## How do I show the rate limit in a Vite React app?
 
-Check for status `429` and read `Retry-After` to tell the visitor how long to
-wait:
+Check for status `429` and read `Retry-After` to tell the visitor roughly how
+long to wait. The routes above set it from `reset`, the end of the current
+window. With a sliding window, requests free up gradually, so treat it as an
+estimate: the next request may pass a little earlier or be blocked again
+soon after.
 
 ```tsx src/Chat.tsx
 import { useState } from "react";
@@ -100898,7 +100942,7 @@ export default function Chat() {
 
     if (res.status === 429) {
       const seconds = res.headers.get("Retry-After");
-      setError(`Too many messages. Try again in ${seconds} seconds.`);
+      setError(`Too many messages. Try again in about ${seconds} seconds.`);
       return;
     }
 
@@ -100934,7 +100978,9 @@ own `prefix` so their counters don't mix.
 
 LLM calls cost per token, so a request count alone may not be enough. Use the
 `rate` option to subtract more than one unit per request, for example the
-number of tokens in the prompt, and a token bucket to allow short bursts:
+number of tokens in the prompt. A token bucket refills a fixed amount at each
+interval and holds up to a maximum, so a visitor who has been quiet can spend a
+larger burst at once:
 
 ```ts
 import { Ratelimit } from "@upstash/ratelimit";
@@ -100942,8 +100988,9 @@ import { Redis } from "@upstash/redis";
 
 const tokenLimit = new Ratelimit({
   redis: Redis.fromEnv(),
-  // 20,000 tokens per hour, refilled continuously
-  limiter: Ratelimit.tokenBucket(20_000, "1 h", 20_000),
+  // Adds 2,000 tokens every 6 minutes (20,000 per hour) and holds up to
+  // 20,000, so a quiet visitor can spend a burst of up to 20,000 at once
+  limiter: Ratelimit.tokenBucket(2_000, "6 m", 20_000),
   prefix: "ratelimit:tokens",
 });
 
