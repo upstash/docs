@@ -1,9 +1,9 @@
 ---
 title: "Reading"
-description: "get with ranges and conditions, info, exists and list, public URLs, and signed read URLs on a private bucket."
+description: "get with ranges and conditions, serving a file from your route, info, exists, list and folders, public URLs, and signed read URLs on a private bucket."
 ---
 
-This page covers reading objects from your server: `get` for the bytes, `info` for the facts, `exists` for a boolean, `list` for a page of keys, and signed read URLs for a link that reads a private object without going through your server.
+This page covers reading objects from your server: `get` for the bytes, `serve` to answer a browser with a file, `info` for the facts, `exists` for a boolean, `list` for a page of keys, and signed read URLs for a link that reads a private object without going through your server.
 
 <CodeGroup>
 ```ts TypeScript
@@ -104,10 +104,26 @@ When storage answers with part of the object, `range` on the result says which p
 - **Every etag the SDK returns can be passed back unchanged.** `ifNoneMatch` compares weakly, so `W/"9f3c..."` from a browser matches too. `ifMatch` compares strongly, so a weak etag never matches it.
 - **Conditions are checked before the range.** A matching `ifNoneMatch` throws `not_modified` even when the range is outside the object.
 
-### Serving a file from your own route
+### Stored encodings
+
+```ts
+await bucket.put("assets/app.js", gzippedBytes, { contentType: "text/javascript", encoding: "gzip" })
+
+const res = await bucket.get("assets/app.js")
+res.encoding  // 'gzip'
+res.body      // the gzipped bytes, exactly as stored
+```
+
+`get` always hands back the bytes as they were stored. For an object stored with an [encoding](/blob/bucket/writing#download-name-compression-and-language), that means still compressed: `size`, `range` and the etag all describe those bytes. Decompress them yourself if you need the plain content, for example with `new DecompressionStream("gzip")`. TypeScript only.
+
+Reading such an object costs one extra request, because the fetch built into Node, Bun and Workers would otherwise decompress the body on its own.
+
+---
+
+## serve
 
 ```ts app/files/[...path]/route.ts
-import { BlobError, Bucket } from "@upstash/blob"
+import { Bucket } from "@upstash/blob"
 import { getUser } from "@/lib/auth"
 
 const bucket = Bucket.fromEnv()
@@ -115,49 +131,40 @@ const bucket = Bucket.fromEnv()
 export async function GET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
   const user = await getUser(request)
   if (!user) return new Response("Unauthorized", { status: 401 })
-  const path = `users/${user.id}/${(await params).path.join("/")}`
 
-  // If-Range: the part only if the file is still this version, else the whole file.
-  const ifRange = request.headers.get("if-range")
-  const strongEtag = ifRange !== null && /^"[\x21\x23-\x7e]*"$/.test(ifRange)
-  const range = ifRange === null || strongEtag ? request.headers.get("range") : null
-  const ifNoneMatch = request.headers.get("if-none-match")
-
-  try {
-    const file = await bucket
-      .get(path, { range, ifNoneMatch, ifMatch: strongEtag ? ifRange : null })
-      .catch((e) => {
-        if (BlobError.is(e) && e.code === "conflict") return bucket.get(path, { ifNoneMatch })
-        throw e
-      })
-    const headers = new Headers({
-      "content-type": file.contentType,
-      "content-length": String(file.range?.length ?? file.size),
-      etag: file.etag,
-      "accept-ranges": "bytes",
-      "cache-control": "private, no-cache",
-    })
-    if (!file.range) return new Response(file.body, { headers })
-
-    const { offset, length } = file.range
-    headers.set("content-range", `bytes ${offset}-${offset + length - 1}/${file.size}`)
-    return new Response(file.body, { status: 206, headers })
-  } catch (e) {
-    if (!BlobError.is(e)) throw e
-    if (e.code === "not_modified") {
-      return new Response(null, { status: 304, headers: { etag: e.etag ?? "" } })
-    }
-    if (e.code === "range_not_satisfiable") {
-      const headers = e.size === undefined ? {} : { "content-range": `bytes */${e.size}` }
-      return new Response(null, { status: 416, headers })
-    }
-    if (e.code === "not_found") return new Response("Not found", { status: 404 })
-    throw e
-  }
+  return bucket.serve(request, `users/${user.id}/${(await params).path.join("/")}`)
 }
+
+export const HEAD = GET
 ```
 
-A video element seeks with `Range` and gets a 206; a repeat visit sends the etag back as `If-None-Match` and gets a 304 with no body. A browser that already holds part of the file sends `If-Range` with its etag. `get` has no `If-Range` option, so the route sends that etag as `ifMatch`: an unchanged file answers with the part, and a changed one throws `conflict`, so the route reads the whole file instead of joining two versions. An `If-Range` that is a date, a weak etag or anything but one quoted etag gets the whole file. `not_modified` carries the current etag for that answer, and `range_not_satisfiable` carries the size for the `Content-Range` a 416 should have. Answer a 304 with no body: the error's JSON is for an upload route, not for this.
+`serve` answers a browser's request with a file from the bucket, the way a static file server would. Use it when a private file has to come from your own route, for example behind your login, instead of through a [signed read URL](#signed-read-urls). TypeScript only.
+
+A video player shows why it matters. When the user jumps to minute 3, the player asks for just that part of the file with a `Range` header, and `serve` answers with only those bytes. When the page is opened again, the browser asks "has this changed?" with the etag it kept, and `serve` answers 304 with no body.
+
+| The request | The answer |
+| --- | --- |
+| A plain GET | 200 with the whole file. |
+| `Range: bytes=1000-1999` | 206 with those bytes and `Content-Range`. A range that starts past the end is 416 with `Content-Range: bytes */<size>`. Several ranges or a malformed one get the whole file. |
+| `If-Range` with the etag or date the browser holds | The part if the file is still that version, the whole file if it changed. A weak etag gets the whole file. |
+| `If-None-Match` or `If-Modified-Since` that still matches | 304 with no body. |
+| `If-Match` or `If-Unmodified-Since` that fails | 412. |
+| HEAD | The same headers as a GET, with no body. |
+| Any other method | 405 with `Allow: GET, HEAD`. |
+| A missing file | 404. Any other storage error throws, so your route decides what to answer. |
+
+Every 200 and 206 carries `Content-Type`, `Content-Length`, `ETag`, `Last-Modified`, `Accept-Ranges: bytes` and the `Cache-Control` the file was stored with, plus `Content-Disposition`, `Content-Encoding` and `Content-Language` when the file has them. A file stored with an encoding goes out as stored, and the browser decompresses it.
+
+Both options are optional.
+
+| Option | What it does |
+| --- | --- |
+| `headers` | Added to every answer, including 304 and 404, replacing a header of the same name. For example `{ "cache-control": "no-store" }` or CORS headers. |
+| `downloadAs` | Answers with `Content-Disposition: attachment` and this filename, so the browser saves the file instead of showing it. |
+
+Files your users upload can be HTML or SVG. Served from your own domain, the browser would run them as part of your site. For files you did not write yourself, pass `downloadAs`, or add `{ "content-security-policy": "sandbox" }` to `headers`.
+
+On Cloudflare Workers, return the response as it is. If you copy it into a new `Response`, a file stored with an encoding can be compressed a second time.
 
 ---
 
@@ -193,6 +200,20 @@ info.Metadata    // map[owner:u7]
 </CodeGroup>
 
 One HEAD request. The same record as `get` without the bytes, so reading a 2 GB object's facts is cheap. A missing object throws `not_found`.
+
+In TypeScript, `info` and `get` also report how the object was stored, each field only when it was:
+
+```ts
+const info = await bucket.info("exports/q3.csv.gz")
+
+info.downloadAs  // 'q3.csv', when it was stored with downloadAs
+info.encoding    // 'gzip'
+info.language    // 'en'
+info.sha256      // '9f86d081...', hex, when it was written with sha256
+info.sha1        // hex, when it was written with sha1
+```
+
+Storage reports back a SHA-256 or SHA-1 the object was written with, but not an MD5. For an object written in one request, the etag already is its MD5. See [Checksums](/blob/bucket/writing#checksums).
 
 Metadata comes back from `get` and `info` only, with keys lowercased. See [Metadata](/blob/bucket/writing#metadata).
 
@@ -286,10 +307,25 @@ All three options are optional.
 | Prefix | none, the whole bucket | Only keys starting with this. |
 | Limit | storage picks, at most 1000 | Page size, clamped to 1 to 1000. |
 | Cursor | none, the first page | The cursor from the previous page. |
+| Delimiter | none | Groups keys into folders. TypeScript only; see [Folders](#folders). |
 
 Each entry carries path, size, etag, timestamp and URLs. There is no content type or metadata; reading those is one `info` per object.
 
 The prefix is the only filter. There is no query by owner, type or date, so "this user's files" has to be a prefix you chose at upload time. An app that needs to query its files should keep its own table and treat the bucket as storage, not an index.
+
+### Folders
+
+```ts
+// photos/2026/jan.jpg, photos/2026/feb.jpg, photos/2025/dec.jpg, photos/cover.jpg
+const page = await bucket.list({ prefix: "photos/", delimiter: "/" })
+
+page.blobs    // [photos/cover.jpg], the files directly in photos/
+page.folders  // ['photos/2025/', 'photos/2026/']
+```
+
+A bucket has no real folders, only keys with `/` in them. A delimiter lets you browse it as if it had them: keys that continue past the next `/` are not listed one by one, and each "folder" comes back once in `folders`, ending in the delimiter. Pass one of them back as the prefix to open it.
+
+Without a delimiter, `folders` is an empty array. Folders count toward the limit, and the cursor pages through files and folders together. TypeScript only; in Python and Go, use an [S3 client](/blob/bucket/connecting#using-an-s3-client).
 
 ---
 

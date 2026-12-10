@@ -2252,14 +2252,13 @@ The SDK sends its version, runtime and platform as headers on credential and sig
 
 <CodeGroup>
 ```ts TypeScript
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3"
+import { ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3"
 
 const { endpoint, region, bucket: name, credentials } = bucket.s3()
 const s3 = new S3Client({ endpoint, region, credentials })
 
-await s3.send(
-  new GetObjectCommand({ Bucket: name, Key: "reports/q3.pdf", Range: "bytes=0-1023" }),
-)
+// The keys after reports/2026-06: StartAfter, which list() does not take.
+await s3.send(new ListObjectsV2Command({ Bucket: name, Prefix: "reports/", StartAfter: "reports/2026-06" }))
 ```
 
 ```python Python
@@ -2290,7 +2289,7 @@ client.GetObject(ctx, &s3.GetObjectInput{
 ```
 </CodeGroup>
 
-Buckets are S3-compatible. The client's `s3()` returns a config for an S3 client, for anything the SDK does not wrap: byte ranges, conditional GETs, delimiters and common prefixes, object tagging. The credentials in it are short-lived; see [Minting temporary credentials](/docs/blob/reference/signing#minting-temporary-credentials).
+Buckets are S3-compatible. The client's `s3()` returns a config for an S3 client, for anything the SDK does not wrap: customer-supplied encryption keys, the infrequent access storage class, listing from a given key, and in Python and Go, delimiters and common prefixes, byte ranges and conditional GETs. The credentials in it are short-lived; see [Minting temporary credentials](/docs/blob/reference/signing#minting-temporary-credentials).
 
 Wiring it into an S3 client: [TypeScript](/docs/blob/sdks/ts/overview#using-an-s3-client), [Python](/docs/blob/sdks/py/overview#using-an-s3-client), [Go](/docs/blob/sdks/go/overview#using-an-s3-client).
 
@@ -2602,7 +2601,7 @@ A delete never raises `not_found`. Statuses and extra fields are on [Errors](/do
 # Reading
 Source: https://upstash.com/docs/blob/bucket/reading
 
-This page covers reading objects from your server: `get` for the bytes, `info` for the facts, `exists` for a boolean, `list` for a page of keys, and signed read URLs for a link that reads a private object without going through your server.
+This page covers reading objects from your server: `get` for the bytes, `serve` to answer a browser with a file, `info` for the facts, `exists` for a boolean, `list` for a page of keys, and signed read URLs for a link that reads a private object without going through your server.
 
 <CodeGroup>
 ```ts TypeScript
@@ -2671,7 +2670,99 @@ res.Body        // io.ReadCloser
 
 A missing object throws a `BlobError` with code `not_found`, status 404. See [Errors](/docs/blob/reference/errors).
 
-There is no range option. For byte ranges, use an [S3 client](/docs/blob/bucket/connecting#using-an-s3-client).
+### Part of an object, or only if it changed
+
+```ts
+const head = await bucket.get("videos/intro.mp4", { range: { offset: 0, length: 65_536 } })
+head.range  // { offset: 0, length: 65536 }, the part in head.body
+head.size   // 48_211_904, the whole object
+
+const fresh = await bucket.get("notes/1.md", { ifNoneMatch: cachedEtag })
+// throws not_modified when cachedEtag is still current
+```
+
+`get` takes a range and conditions in TypeScript. In Python and Go, use an [S3 client](/docs/blob/bucket/connecting#using-an-s3-client) for these.
+
+| Option | Description |
+| --- | --- |
+| `range` | `{ offset, length }`, `{ offset }` to the end, `{ suffix }` for the last bytes, or a request's `Range` header value. |
+| `ifNoneMatch` | An etag, a comma-separated list of them, or `*`. Throws `not_modified` when one matches. |
+| `ifModifiedSince` | A `Date`. Throws `not_modified` when the object has not changed since. Ignored when `ifNoneMatch` is set. |
+| `ifMatch` | An etag, a list of them, or `*`. Throws `conflict` when none matches. |
+| `ifUnmodifiedSince` | A `Date`. Throws `conflict` when the object changed since. |
+
+`null` means not set for every option, so `request.headers.get("range")` can go in as it is.
+
+When storage answers with part of the object, `range` on the result says which part `body` holds, and `size` is still the size of the whole object. Without a range, or when the whole object comes back, `range` is not set.
+
+* **A range that runs past the end is cut short.** `{ offset: 5, length: 100 }` on a 10-byte object reads bytes 5 to 9, and `{ suffix: 20 }` reads all 10.
+* **A range that starts at or past the end throws `range_not_satisfiable`, status 416.** So does any byte range on an empty object. The error's `size` is the object's size; the SDK looks it up with one HEAD request, because storage does not send it.
+* **A `Range` header that is not one byte range is ignored, and the whole object comes back.** Several ranges (`bytes=0-1,4-5`), another unit, an end before the start, or anything malformed. This is what HTTP allows a server to do. The `bytes` unit is matched in any case.
+* **A length or suffix of 0, a negative number, or a fraction is refused with `invalid_input`** before any request is sent. So is a string carrying a line break or another control character except tab. A byte past ASCII, which a client can send, makes a `Range` header unreadable, so it is ignored, and makes an `ifNoneMatch` match nothing, so the whole object comes back; in `ifMatch` it is refused.
+* **Every etag the SDK returns can be passed back unchanged.** `ifNoneMatch` compares weakly, so `W/"9f3c..."` from a browser matches too. `ifMatch` compares strongly, so a weak etag never matches it.
+* **Conditions are checked before the range.** A matching `ifNoneMatch` throws `not_modified` even when the range is outside the object.
+
+### Stored encodings
+
+```ts
+await bucket.put("assets/app.js", gzippedBytes, { contentType: "text/javascript", encoding: "gzip" })
+
+const res = await bucket.get("assets/app.js")
+res.encoding  // 'gzip'
+res.body      // the gzipped bytes, exactly as stored
+```
+
+`get` always hands back the bytes as they were stored. For an object stored with an [encoding](/docs/blob/bucket/writing#download-name-compression-and-language), that means still compressed: `size`, `range` and the etag all describe those bytes. Decompress them yourself if you need the plain content, for example with `new DecompressionStream("gzip")`. TypeScript only.
+
+Reading such an object costs one extra request, because the fetch built into Node, Bun and Workers would otherwise decompress the body on its own.
+
+***
+
+## serve
+
+```ts app/files/[...path]/route.ts
+import { Bucket } from "@upstash/blob"
+import { getUser } from "@/lib/auth"
+
+const bucket = Bucket.fromEnv()
+
+export async function GET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
+  const user = await getUser(request)
+  if (!user) return new Response("Unauthorized", { status: 401 })
+
+  return bucket.serve(request, `users/${user.id}/${(await params).path.join("/")}`)
+}
+
+export const HEAD = GET
+```
+
+`serve` answers a browser's request with a file from the bucket, the way a static file server would. Use it when a private file has to come from your own route, for example behind your login, instead of through a [signed read URL](#signed-read-urls). TypeScript only.
+
+A video player shows why it matters. When the user jumps to minute 3, the player asks for just that part of the file with a `Range` header, and `serve` answers with only those bytes. When the page is opened again, the browser asks "has this changed?" with the etag it kept, and `serve` answers 304 with no body.
+
+| The request | The answer |
+| --- | --- |
+| A plain GET | 200 with the whole file. |
+| `Range: bytes=1000-1999` | 206 with those bytes and `Content-Range`. A range that starts past the end is 416 with `Content-Range: bytes */<size>`. Several ranges or a malformed one get the whole file. |
+| `If-Range` with the etag or date the browser holds | The part if the file is still that version, the whole file if it changed. A weak etag gets the whole file. |
+| `If-None-Match` or `If-Modified-Since` that still matches | 304 with no body. |
+| `If-Match` or `If-Unmodified-Since` that fails | 412. |
+| HEAD | The same headers as a GET, with no body. |
+| Any other method | 405 with `Allow: GET, HEAD`. |
+| A missing file | 404. Any other storage error throws, so your route decides what to answer. |
+
+Every 200 and 206 carries `Content-Type`, `Content-Length`, `ETag`, `Last-Modified`, `Accept-Ranges: bytes` and the `Cache-Control` the file was stored with, plus `Content-Disposition`, `Content-Encoding` and `Content-Language` when the file has them. A file stored with an encoding goes out as stored, and the browser decompresses it.
+
+Both options are optional.
+
+| Option | What it does |
+| --- | --- |
+| `headers` | Added to every answer, including 304 and 404, replacing a header of the same name. For example `{ "cache-control": "no-store" }` or CORS headers. |
+| `downloadAs` | Answers with `Content-Disposition: attachment` and this filename, so the browser saves the file instead of showing it. |
+
+Files your users upload can be HTML or SVG. Served from your own domain, the browser would run them as part of your site. For files you did not write yourself, pass `downloadAs`, or add `{ "content-security-policy": "sandbox" }` to `headers`.
+
+On Cloudflare Workers, return the response as it is. If you copy it into a new `Response`, a file stored with an encoding can be compressed a second time.
 
 ***
 
@@ -2707,6 +2798,20 @@ info.Metadata    // map[owner:u7]
 </CodeGroup>
 
 One HEAD request. The same record as `get` without the bytes, so reading a 2 GB object's facts is cheap. A missing object throws `not_found`.
+
+In TypeScript, `info` and `get` also report how the object was stored, each field only when it was:
+
+```ts
+const info = await bucket.info("exports/q3.csv.gz")
+
+info.downloadAs  // 'q3.csv', when it was stored with downloadAs
+info.encoding    // 'gzip'
+info.language    // 'en'
+info.sha256      // '9f86d081...', hex, when it was written with sha256
+info.sha1        // hex, when it was written with sha1
+```
+
+Storage reports back a SHA-256 or SHA-1 the object was written with, but not an MD5. For an object written in one request, the etag already is its MD5. See [Checksums](/docs/blob/bucket/writing#checksums).
 
 Metadata comes back from `get` and `info` only, with keys lowercased. See [Metadata](/docs/blob/bucket/writing#metadata).
 
@@ -2800,10 +2905,25 @@ All three options are optional.
 | Prefix | none, the whole bucket | Only keys starting with this. |
 | Limit | storage picks, at most 1000 | Page size, clamped to 1 to 1000. |
 | Cursor | none, the first page | The cursor from the previous page. |
+| Delimiter | none | Groups keys into folders. TypeScript only; see [Folders](#folders). |
 
 Each entry carries path, size, etag, timestamp and URLs. There is no content type or metadata; reading those is one `info` per object.
 
 The prefix is the only filter. There is no query by owner, type or date, so "this user's files" has to be a prefix you chose at upload time. An app that needs to query its files should keep its own table and treat the bucket as storage, not an index.
+
+### Folders
+
+```ts
+// photos/2026/jan.jpg, photos/2026/feb.jpg, photos/2025/dec.jpg, photos/cover.jpg
+const page = await bucket.list({ prefix: "photos/", delimiter: "/" })
+
+page.blobs    // [photos/cover.jpg], the files directly in photos/
+page.folders  // ['photos/2025/', 'photos/2026/']
+```
+
+A bucket has no real folders, only keys with `/` in them. A delimiter lets you browse it as if it had them: keys that continue past the next `/` are not listed one by one, and each "folder" comes back once in `folders`, ending in the delimiter. Pass one of them back as the prefix to open it.
+
+Without a delimiter, `folders` is an empty array. Folders count toward the limit, and the cursor pages through files and folders together. TypeScript only; in Python and Go, use an [S3 client](/docs/blob/bucket/connecting#using-an-s3-client).
 
 ***
 
@@ -3070,7 +3190,8 @@ Every option is optional.
 | Size | what the body carries | The exact length in bytes, for a stream whose size is not otherwise known. |
 | Allow overwrite | on | Off refuses the write if something is already at the path. The refusal is `already_exists`. Unlike Vercel Blob, the default overwrites, so `put` stays safe to retry. |
 | If unchanged | none | An etag. The write fails with `conflict` if the object changed since you read it. |
-| SHA-256 | none | The digest the body must have. Storage refuses a body that does not match with `checksum_mismatch` and stores nothing. TypeScript only. See [Checksums](#checksums). |
+| SHA-256, SHA-1, MD5 | none | The digest the body must have, one per write. Storage refuses a body that does not match with `checksum_mismatch` and stores nothing. TypeScript only. See [Checksums](#checksums). |
+| Download as, encoding, language | none | How the file is presented when it is read: a filename to save it as, the compression its bytes are already in, its language. TypeScript only. See [Download name, compression and language](#download-name-compression-and-language). |
 | Multipart | the [multipart threshold](/docs/blob/uploads/large-files#the-multipart-threshold) | Bodies over this size go up in parts. Set it on to always use parts, or off to never use them. See [Large bodies](#large-bodies). |
 
 Sizes are byte counts like `4096`, `'20mb'`, or `'32MiB'` ([Types](/docs/blob/reference/types#size)). The content type grammar and wildcards are on [Constraints](/docs/blob/uploads/constraints).
@@ -3356,7 +3477,7 @@ Both turn multipart off, so a conditional write of a large body goes up as one r
 <CodeGroup>
 ```ts TypeScript
 await bucket.put("big.bin", body, { allowOverwrite: false, multipart: true })
-// BlobError: Multipart: allowOverwrite: false, ifUnchanged and sha256 are single-PUT only
+// BlobError: Multipart: allowOverwrite: false, ifUnchanged, md5, sha1 and sha256 are single-PUT only
 ```
 
 ```python Python
@@ -3383,13 +3504,52 @@ await bucket.put("releases/v2.tar.gz", body, { sha256: manifest.sha256 })
 
 // A body that does not match is refused and nothing is stored:
 // BlobError: The body did not match its sha256 -- code 'checksum_mismatch', status 400
+
+// SHA-1 and MD5 work the same way.
+await bucket.put("releases/v2.tar.gz", body, { md5: manifest.md5 })
 ```
 
-Pass the SHA-256 a body should have, as 64 hex characters in either case or as the 32 raw bytes (`ArrayBuffer` or `Uint8Array`). Storage hashes the bytes it receives and refuses the write with `checksum_mismatch` when they differ. Nothing is stored, and an object already at the path is left as it was. The SDK does not hash the body itself, so a stream still goes straight through. Any other value is refused with `invalid_input` before a request is made.
+A checksum is a fingerprint of the file's bytes. Pass the one you expect, and storage hashes the bytes it receives and compares. If a byte got lost or changed on the way, it refuses the write with `checksum_mismatch`: nothing is stored, and an object already at the path is left as it was. The SDK does not hash the body itself, so a stream still goes straight through.
+
+| Option | Hex | Raw bytes (`ArrayBuffer` or `Uint8Array`) |
+| --- | --- | --- |
+| `sha256` | 64 characters, either case | 32 |
+| `sha1` | 40 characters | 20 |
+| `md5` | 32 characters | 16 |
+
+Anything else is refused with `invalid_input` before a request is made. Pass one per write: storage checks a single digest, so two of them are refused with `invalid_input` too.
 
 A checksum covers the whole object, so, like the conditional writes, it is single-PUT only: the body goes up as one request whatever its size, up to about 5 GiB. Combining it with multipart forced on is refused with `invalid_input`. It works with every other option, including the conditional writes, which storage checks first.
 
+Storage keeps a SHA-256 or SHA-1 with the object, and `info` and `get` hand it back as hex in `sha256` or `sha1`. It keeps no MD5, but for an object written in one request the etag already is the MD5.
+
 Only the TypeScript SDK takes a checksum.
+
+***
+
+## Download name, compression and language
+
+```ts TypeScript
+// The browser saves this file as "Q3 report.pdf" instead of opening it.
+await bucket.put("reports/9f3c.pdf", pdf, { contentType: "application/pdf", downloadAs: "Q3 report.pdf" })
+
+// Bytes you compressed at build time, served compressed and unpacked by the browser.
+await bucket.put("assets/app.js", gzippedBytes, { contentType: "text/javascript", encoding: "gzip" })
+
+await bucket.put("legal/terms.html", html, { contentType: "text/html", language: "de" })
+```
+
+Three options decide how the file is presented whenever it is read, through its public URL, a signed read URL or [`serve`](/docs/blob/bucket/reading#serve):
+
+| Option | Stored as | What it does |
+| --- | --- | --- |
+| `downloadAs` | `Content-Disposition: attachment` | The browser saves the file under this name instead of showing it. Unicode names arrive intact. Same as `downloadAs` on a [signed read URL](/docs/blob/bucket/reading#download-filename), but stored with the file. |
+| `encoding` | `Content-Encoding` | The compression the bytes are already in, such as `gzip` or `br`. The SDK does not compress anything: you pass bytes that are already compressed, and the browser decompresses them. |
+| `language` | `Content-Language` | The language of the content, such as `en` or `de-CH`. |
+
+`put`, [signed upload URLs](#signed-upload-urls), [`copy` and `move`](#copy-and-move) and a [multipart upload](/docs/blob/uploads/large-files#step-by-step-from-the-server) all take them, and `info` and `get` read them back. With an encoding, `contentTypes` checks only the declared type, since compressed bytes say nothing about what is inside them; and `get` hands back the bytes still compressed, see [Stored encodings](/docs/blob/bucket/reading#stored-encodings).
+
+A value that cannot be a header, such as an encoding with a space in it, is refused with `invalid_input`. TypeScript only.
 
 ***
 
@@ -3480,8 +3640,9 @@ Every option is optional, and `move` takes the same ones as `copy`. Names and ty
 | Content type | the source's | What the destination is stored as. |
 | Cache | the source's, else the bucket default | The `Cache-Control` the destination is stored with. |
 | Metadata | the source's | Replaces the metadata outright. It is not merged with the source's. |
+| Download as, encoding, language | the source's | See [Download name, compression and language](#download-name-compression-and-language). TypeScript only. |
 
-With no options the destination is an exact copy. Passing any one of them makes storage rewrite all three, so the SDK reads the other two off the source first and sends them back unchanged.
+With no options the destination is an exact copy. Passing any one of them makes storage rewrite all of them, so the SDK reads the rest off the source first and sends them back unchanged.
 
 A move is not atomic. If the copy lands and the delete fails, `move` throws `move_left_a_copy` and keeps both objects. Retry the source delete to recover; see [Deleting](/docs/blob/bucket/deleting#move-leaves-a-copy-on-failure).
 
@@ -3510,6 +3671,8 @@ A body over the [multipart threshold](/docs/blob/uploads/large-files#the-multipa
 * A single PUT cannot carry more than about 5 GiB. Multipart off on a body that big throws `too_large`.
 * Parts are sent four at a time, fewer for bodies over about 3 GB to bound the memory held by buffered parts. Any failure aborts the whole upload before throwing, so nothing is left behind.
 * A body that does not match a declared size throws `invalid_input`.
+
+To send a large file in pieces yourself, across several requests or from somewhere other than your server, start a multipart upload with `multipart`. See [Step by step from the server](/docs/blob/uploads/large-files#step-by-step-from-the-server). TypeScript only.
 
 ***
 
@@ -3581,12 +3744,15 @@ Every option is optional.
 | Metadata | none | Written as `x-amz-meta-*`, under the same rules as `put`. |
 | Size | none, any length | Pins the body's exact length, so a URL handed out for one file cannot upload another size. |
 | Allow overwrite | on | Off refuses the upload if something is already at the path. |
+| Download as, encoding, language | none | Stored with the object, see [Download name, compression and language](#download-name-compression-and-language). TypeScript only. |
 
 The returned headers are signed into the URL and must be sent verbatim. Drop one, change one, or add one, and storage answers 403. That is what stops the uploader from changing metadata.
 
 The returned expiry may be sooner than what you asked for. Cache the link until then rather than computing your own deadline; see [Use the returned expiry](/docs/blob/bucket/reading#use-the-returned-expiry).
 
-For a browser upload, use the [upload handler](/docs/blob/uploads/upload-handler) instead. A signed URL is one PUT: no multipart, no resume, and nothing tells your server it happened.
+For a browser upload, use the [upload handler](/docs/blob/uploads/upload-handler) instead. A signed URL is one PUT: nothing resumes it, and nothing tells your server it happened.
+
+In TypeScript a signed URL can also carry one part of a multipart upload you started: pass `uploadId` and `part`. See [Signed part URLs](/docs/blob/uploads/large-files#signed-part-urls).
 
 ***
 
@@ -3950,19 +4116,21 @@ Catching it and reading its fields: [TypeScript](/docs/blob/sdks/ts/errors), [Py
 
 ## The codes
 
-The status is what an upload route answers with.
+The status is what an upload route answers with, except for `not_modified`, which is never a refusal.
 
 | Code | Status | Default message | When you see it |
 | ---- | ------ | --------------- | --------------- |
 | `not_found` | 404 | `not found` | `get`, `info` or `copy` on a path that is not there. Storage answered `NoSuchKey` or `NoSuchUpload`. An unknown upload route. A completion whose object never landed. |
-| `already_exists` | 409 | `already exists` | `put` with overwrites refused against a path that already has an object. Carries the existing etag and size. |
-| `conflict` | 409 | `the object changed since it was read` | An if-unchanged etag did not match, or storage answered `PreconditionFailed`. Also a [JSON update](/docs/blob/bucket/writing#updating-json) giving up after its maximum attempts. |
+| `already_exists` | 409 | `already exists` | `put`, or a multipart upload's `complete`, with overwrites refused against a path that already has an object. Carries the existing etag and size. |
+| `conflict` | 409 | `the object changed since it was read` | An if-unchanged etag did not match, or storage answered `PreconditionFailed`. Also a [JSON update](/docs/blob/bucket/writing#updating-json) giving up after its maximum attempts, and a `get` whose `ifMatch` or `ifUnmodifiedSince` failed. |
+| `not_modified` | 304 | `not modified since the copy the caller has` | A `get` whose `ifNoneMatch` or `ifModifiedSince` says the caller's copy is current. Carries the current etag. Not a refusal, so an upload route that lets one escape answers 500. TypeScript only for now; see [Part of an object](/docs/blob/bucket/reading#part-of-an-object-or-only-if-it-changed). |
+| `range_not_satisfiable` | 416 | `the range starts at or past the end of the object` | A `get` whose range starts at or past the end, or any byte range on an empty object. Carries the object's size when it could be read. TypeScript only for now. |
 | `content_type_not_allowed` | 400 | `content type not allowed` | The declared type is not in the allowed content types, or the file's leading bytes contradict the declaration. |
-| `invalid_input` | 400 | `invalid input` | Arguments the SDK will not accept: metadata outside printable ASCII, a malformed upload request body, `input` that fails the route's schema, a delete target that is none of the three shapes (in Python, both or neither of paths and `prefix=`), a signed URL for a path with an empty segment, a SHA-256 that is not 64 hex characters or 32 bytes, a streamed body that ends short of its declared size or runs past it. Browser `upload()` or a hook's `start` where there is no `XMLHttpRequest`, such as a Node script. |
+| `invalid_input` | 400 | `invalid input` | Arguments the SDK will not accept: metadata outside printable ASCII, a malformed upload request body, `input` that fails the route's schema, a delete target that is none of the three shapes (in Python, both or neither of paths and `prefix=`), a signed URL for a path with an empty segment, a SHA-256, SHA-1 or MD5 of the wrong length, or more than one of them, multipart parts storage refuses at `complete` for their sizes or etags, a streamed body that ends short of its declared size or runs past it. Browser `upload()` or a hook's `start` where there is no `XMLHttpRequest`, such as a Node script. |
 | `too_large` | 413 | `too large` | Over the max size, over the route's constraints, or over what a single PUT can carry when the body cannot go up in parts: multipart is off, or the write is single-PUT only. Also a 413 from storage or from your platform. |
 | `empty_body` | 400 | `empty body` | A zero-byte file at `begin`, or a `put` from an incoming request with no body left to read. |
 | `length_required` | 411 | `length required` | `put` of an unknown-length stream with neither a size nor a max size. |
-| `checksum_mismatch` | 400 | `the body did not match its sha256` | `put` with a [SHA-256](/docs/blob/bucket/writing#checksums) the bytes storage received do not match. Storage answered `BadDigest`, and nothing was stored. |
+| `checksum_mismatch` | 400 | `the body did not match its sha256` | `put` with a [checksum](/docs/blob/bucket/writing#checksums) the bytes storage received do not match. The message names the digest: `sha256`, `sha1` or `md5`. Storage answered `BadDigest`, and nothing was stored. |
 | `signature_mismatch` | 403 | `signature mismatch` | A 403 from storage that is not a credential problem: the body length or type does not match what was signed. Also a completion where the stored size is not the declared size. |
 | `unauthorized` | 401 | `unauthorized` | The bucket token was rejected, or your own auth check refused the upload. |
 | `forbidden` | 403 | `forbidden` | A completion token that is not valid for this route, or has expired. Also a signed URL Upstash refused for the bucket, such as an upload URL on a read-only bucket; the error's cause says why (`reason` in Python). |
@@ -3986,8 +4154,8 @@ Some codes carry extra details. Their names and types in each SDK: [TypeScript](
 | ------ | ------ |
 | Hint | Any code. `signature_mismatch` and `length_required` have a built-in one, and many call sites add their own. |
 | Failed paths | `partial_delete`: the paths that survived the delete. |
-| Etag | `already_exists`: the etag of what is already there. |
-| Size | `already_exists`: the size of what is already there. |
+| Etag | `already_exists`: the etag of what is already there. `not_modified`: the current etag. |
+| Size | `already_exists`: the size of what is already there. `range_not_satisfiable`: the object's size, when it could be read. |
 | Retry after | `mint_backoff`: seconds the credential service asked the caller to wait. On another code, only when you set it yourself. |
 | Cause | The underlying error, when there was one. |
 
@@ -4134,6 +4302,8 @@ Storage errors are normalized before they leave the SDK, first matching wins.
 | ---------------- | ------- |
 | 404, or `NoSuchKey` / `NoSuchUpload` | `not_found` |
 | 412, or `PreconditionFailed` | `conflict` |
+| 304, on a `get` with a condition | `not_modified`, with storage's etag |
+| 416, on a `get` with a range | `range_not_satisfiable`, with the size from one HEAD request |
 | 401 | `unauthorized` |
 | 403 with `ExpiredToken`, `InvalidAccessKeyId` or `TokenRefreshRequired` | `unauthorized`, "storage refused the temporary credential", hinting that it expired mid-request and the SDK re-mints and retries once |
 | any other 403 | `signature_mismatch` |
@@ -4597,8 +4767,8 @@ Four record shapes come back from the SDK. They nest.
 | --- | --- | --- |
 | Object | path, URL, versioned URL, size, etag, uploaded at | `list`, `copy`, `move`, the JSON update |
 | Completed object | an object plus content type | `put`, the completion callback, a finished browser upload |
-| Info | an object plus content type and metadata | `info` |
-| Download | info plus the body | `get` |
+| Info | an object plus content type and metadata, and in TypeScript the download name, encoding, language and stored SHA-256 or SHA-1 when the object has them | `info` |
+| Download | info plus the body, and in TypeScript which part of the object the body holds when a range was read | `get` |
 
 Object fields:
 
@@ -7317,6 +7487,11 @@ Every option is optional. Behaviour and defaults are on [Writing](/docs/blob/buc
 | `allowOverwrite` | `boolean` | `false` refuses the write if something is already at the path. See [Conditional writes](/docs/blob/bucket/writing#conditional-writes). |
 | `ifUnchanged` | `string` | An etag. The write fails with `conflict` if the object changed since you read it. |
 | `sha256` | `string \| ArrayBuffer \| Uint8Array` | The body's SHA-256, as 64 hex characters or the 32 bytes. A body that does not match is refused with `checksum_mismatch`. See [Checksums](/docs/blob/bucket/writing#checksums). |
+| `sha1` | `string \| ArrayBuffer \| Uint8Array` | The body's SHA-1, as 40 hex characters or the 20 bytes. One digest per write. |
+| `md5` | `string \| ArrayBuffer \| Uint8Array` | The body's MD5, as 32 hex characters or the 16 bytes. One digest per write. |
+| `downloadAs` | `string` | Stored as `Content-Disposition: attachment` with this filename. See [Download name, compression and language](/docs/blob/bucket/writing#download-name-compression-and-language). |
+| `encoding` | `string` | The `Content-Encoding` the bytes are already in, such as `'gzip'`. The SDK does not compress. |
+| `language` | `string` | The `Content-Language`, such as `'en'`. |
 | `multipart` | `boolean \| Size` | Where a body stops being one PUT. See [Large bodies](/docs/blob/bucket/writing#large-bodies). |
 
 The result is a [`CompletedBlob`](#records):
@@ -7459,6 +7634,9 @@ const moved = await bucket.move("tmp/9f3c", "reports/q3.pdf", { contentType: "ap
 | `contentType` | `string` | What the destination is stored as. |
 | `cache` | `CacheOption` | The `Cache-Control` the destination is stored with. |
 | `metadata` | `Record<string, string>` | Replaces the metadata outright. |
+| `downloadAs` | `string` | The filename the destination downloads as. |
+| `encoding` | `string` | The `Content-Encoding` of the destination. |
+| `language` | `string` | The `Content-Language` of the destination. |
 
 What carries over from the source is on [copy and move](/docs/blob/bucket/writing#copy-and-move).
 
@@ -7490,15 +7668,25 @@ Returns `{ url: string, headers: Record<string, string>, expiresAt: Date }`. Sen
 | `metadata` | `Record<string, string>` | Written as `x-amz-meta-*`, under the same rules as `put`. |
 | `size` | `Size` | Pins the body's exact length. |
 | `allowOverwrite` | `boolean` | `false` refuses the upload if something is already at the path. |
+| `downloadAs` | `string` | Stored as `Content-Disposition: attachment` with this filename. |
+| `encoding` | `string` | The `Content-Encoding` the upload's bytes are in. |
+| `language` | `string` | The `Content-Language` of the object. |
+| `uploadId` | `string` | With `part`: the multipart upload the part belongs to. |
+| `part` | `number` | With `uploadId`: sign one part, 1 to 10000, instead of a whole object. Only `expiresIn` and `size` go with it. |
 
-Defaults and lifetimes are on [Signed upload URLs](/docs/blob/bucket/writing#signed-upload-urls).
+```ts
+const link = await bucket.signedUploadUrl("videos/talk.mp4", { uploadId: upload.uploadId, part: 2, size: chunk.size })
+await fetch(link.url, { method: "PUT", headers: link.headers, body: chunk })
+```
+
+Defaults and lifetimes are on [Signed upload URLs](/docs/blob/bucket/writing#signed-upload-urls), part URLs on [Signed part URLs](/docs/blob/uploads/large-files#signed-part-urls).
 
 ***
 
 ## get
 
 ```ts
-get(path: string): Promise<BlobDownload>
+get(path: string, options?: GetOptions): Promise<BlobDownload>
 ```
 
 ```ts
@@ -7520,6 +7708,50 @@ const buffer = await new Response((await bucket.get("img/1.png")).body).arrayBuf
 
 A missing object throws `not_found`. See [get](/docs/blob/bucket/reading#get).
 
+```ts
+const part = await bucket.get("videos/intro.mp4", { range: request.headers.get("range") })
+part.range  // { offset: 0, length: 1024 } when storage answered with part of the object
+part.size   // the whole object
+```
+
+| `GetOptions` | Type | Description |
+| --- | --- | --- |
+| `range` | `{ offset: number; length?: number } \| { suffix: number } \| string \| null` | Bytes from `offset`, the last `suffix` bytes, or a `Range` header value. |
+| `ifNoneMatch` | `string \| null` | Throws `not_modified` when an etag matches. |
+| `ifModifiedSince` | `Date \| null` | Throws `not_modified` when unchanged since. |
+| `ifMatch` | `string \| null` | Throws `conflict` when no etag matches. |
+| `ifUnmodifiedSince` | `Date \| null` | Throws `conflict` when changed since. |
+
+`range_not_satisfiable` is thrown for a range that starts at or past the end. Behaviour and edge cases are on [Part of an object, or only if it changed](/docs/blob/bucket/reading#part-of-an-object-or-only-if-it-changed). To answer a browser with the file, use [`serve`](#serve) instead.
+
+An object stored with an `encoding` comes back as stored, still compressed, with `encoding` set. See [Stored encodings](/docs/blob/bucket/reading#stored-encodings).
+
+***
+
+## serve
+
+```ts
+serve(request: Request, path: string, options?: ServeOptions): Promise<Response>
+```
+
+```ts app/files/[...path]/route.ts
+import { bucket } from "@/lib/blob"
+
+export async function GET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
+  const user = await getUser(request)
+  return bucket.serve(request, `users/${user.id}/${(await params).path.join("/")}`)
+}
+```
+
+Answers ranges (206, 416), `If-Range`, conditional requests (304, 412), HEAD and other methods (405), with the headers the file was stored with. A missing file is a 404 `Response`; other storage errors throw.
+
+| `ServeOptions` | Type | Description |
+| --- | --- | --- |
+| `headers` | `HeadersInit` | Added to every response, replacing a header of the same name. |
+| `downloadAs` | `string` | Answers with `Content-Disposition: attachment` and this filename. |
+
+What each request gets is on [serve](/docs/blob/bucket/reading#serve).
+
 ***
 
 ## info and exists
@@ -7537,6 +7769,10 @@ info.etag         // '"9f3c..."'
 info.contentType  // 'application/pdf'
 info.metadata     // { owner: 'u7' }
 info.uploadedAt   // Date
+info.downloadAs   // 'q3.pdf', when stored with downloadAs
+info.encoding     // 'gzip', when stored with encoding
+info.language     // 'en', when stored with language
+info.sha256       // hex, when written with sha256 (sha1 likewise)
 
 if (await bucket.exists("avatars/u7.png")) {
   // ...
@@ -7564,13 +7800,19 @@ do {
 } while (cursor)
 ```
 
-Returns `{ blobs: BlobObject[], cursor: string | undefined }`.
+Returns `{ blobs: BlobObject[], folders: string[], cursor: string | undefined }`.
 
 | Option | Type | Description |
 | --- | --- | --- |
 | `prefix` | `string` | Only keys starting with this. |
 | `limit` | `number` | Page size. |
 | `cursor` | `string` | The `cursor` from the previous page. |
+| `delimiter` | `string` | Usually `'/'`. Keys past the next delimiter come back once each in `folders` instead of in `blobs`. |
+
+```ts
+const { blobs, folders } = await bucket.list({ prefix: "photos/", delimiter: "/" })
+// folders: ['photos/2025/', 'photos/2026/']
+```
 
 Defaults and paging are on [list](/docs/blob/bucket/reading#list).
 
@@ -7649,6 +7891,53 @@ try {
 
 ***
 
+## multipart
+
+```ts
+multipart(path: string, options?: StartMultipartOptions): Promise<MultipartHandle>
+multipart(path: string, uploadId: string): Promise<MultipartHandle>
+
+interface MultipartHandle {
+  readonly path: string
+  readonly uploadId: string
+  uploadPart(partNumber: number, body: PutBody, options?: { size?: number }): Promise<UploadedPart>
+  parts(): Promise<Array<UploadedPart & { size: number }>>
+  complete(parts: readonly UploadedPart[], options?: CompleteMultipartOptions): Promise<CompletedBlob>
+  abort(): Promise<void>
+}
+
+interface UploadedPart {
+  partNumber: number
+  etag: string
+}
+```
+
+```ts
+const upload = await bucket.multipart("videos/talk.mp4", { contentType: "video/mp4" })
+await upload.uploadPart(1, firstChunk)
+
+// In a later request:
+const again = await bucket.multipart("videos/talk.mp4", savedUploadId)
+await again.uploadPart(2, lastChunk)
+const blob = await again.complete(await again.parts())
+```
+
+| `StartMultipartOptions` | Type | Description |
+| --- | --- | --- |
+| `contentType` | `string` | What the finished object is stored as. Default `application/octet-stream`. |
+| `cache` | `CacheOption` | Its `Cache-Control`. |
+| `metadata` | `Record<string, string>` | Custom key-value pairs. |
+| `downloadAs`, `encoding`, `language` | `string` | As on `put`. |
+
+| `CompleteMultipartOptions` | Type | Description |
+| --- | --- | --- |
+| `allowOverwrite` | `boolean` | `false` refuses with `already_exists` if something is at the path. |
+| `ifUnchanged` | `string` | An etag; refuses with `conflict` if the object changed. |
+
+The part size rule, retries and what a refused completion leaves behind are on [Step by step from the server](/docs/blob/uploads/large-files#step-by-step-from-the-server).
+
+***
+
 ## Multipart cleanup
 
 ```ts
@@ -7690,9 +7979,9 @@ Four record types come back from the SDK. They nest. What each field means is on
 | Type | Fields | Returned by |
 | --- | --- | --- |
 | `BlobObject` | `path`, `url?`, `versionedUrl?`, `size`, `etag`, `uploadedAt` | `list()`, `copy()`, `move()`, `updateJson()` |
-| `CompletedBlob` | `BlobObject` plus `contentType` | `put()`, `onUploadComplete`, a finished browser upload |
-| `BlobInfo` | `BlobObject` plus `contentType` and `metadata` | `info()` |
-| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` | `get()` |
+| `CompletedBlob` | `BlobObject` plus `contentType` | `put()`, `multipart().complete()`, `onUploadComplete`, a finished browser upload |
+| `BlobInfo` | `BlobObject` plus `contentType`, `metadata`, and when stored `downloadAs`, `encoding`, `language`, `sha256`, `sha1` | `info()` |
+| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` and `range?: { offset: number; length: number }` | `get()` |
 
 | Field | Type |
 | --- | --- |
@@ -7704,6 +7993,8 @@ Four record types come back from the SDK. They nest. What each field means is on
 | `uploadedAt` | `Date` |
 | `contentType` | `string` |
 | `metadata` | `Record<string, string>` |
+| `downloadAs`, `encoding`, `language` | `string \| undefined` |
+| `sha256`, `sha1` | `string \| undefined`, hex |
 
 All four are exported as types from `@upstash/blob`.
 
@@ -7770,8 +8061,8 @@ try {
 | `message` | `string` | Always. See [Messages](/docs/blob/reference/errors#messages). |
 | `hint` | `string \| undefined` | Any code. See [Hints](/docs/blob/reference/errors#hints). |
 | `failed` | `string[] \| undefined` | `partial_delete`: the paths that survived the delete. |
-| `etag` | `string \| undefined` | `already_exists`: the etag of what is already there. |
-| `size` | `number \| undefined` | `already_exists`: the size of what is already there. |
+| `etag` | `string \| undefined` | `already_exists`: the etag of what is already there. `not_modified`: the current etag. |
+| `size` | `number \| undefined` | `already_exists`: the size of what is already there. `range_not_satisfiable`: the object's size, when it could be read. |
 | `retryAfter` | `number \| undefined` | `mint_backoff`: seconds the credential service asked the caller to wait. On another code, only when you set it yourself. |
 | `cause` | `unknown` | The underlying error, when there was one. Standard `Error.cause`. |
 
@@ -7939,15 +8230,14 @@ Which requests are retried, and the default budget and backoff, are on [Retries]
 ## Using an S3 client
 
 ```ts
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3"
+import { ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3"
 import { bucket } from "@/lib/blob"
 
 const { endpoint, region, bucket: name, credentials } = bucket.s3()
 const s3 = new S3Client({ endpoint, region, credentials })
 
-await s3.send(
-  new GetObjectCommand({ Bucket: name, Key: "reports/q3.pdf", Range: "bytes=0-1023" }),
-)
+// The keys after reports/2026-06: StartAfter, which list() does not take.
+await s3.send(new ListObjectsV2Command({ Bucket: name, Prefix: "reports/", StartAfter: "reports/2026-06" }))
 ```
 
 `bucket.s3()` returns a config for `@aws-sdk/client-s3`. `endpoint` and `credentials` are async providers rather than values. Pass them through as they come, so the aws-sdk can pick up a fresh credential when the old one expires.
@@ -9598,6 +9888,64 @@ func archive(
 </CodeGroup>
 
 A server `put` uses the same threshold and the same multipart option. Over the threshold it sends four parts at a time, fewer for bodies over about 3 GB to bound the memory held by buffered parts. A failed part cancels the others and aborts the upload rather than leaving billed parts behind. An unknown-length stream with neither a size nor a max size throws `length_required`; see [Streams and unknown lengths](/docs/blob/bucket/writing#streams-and-unknown-lengths).
+
+***
+
+## Step by step from the server
+
+```ts app/api/upload/route.ts
+import { Bucket } from "@upstash/blob"
+
+const bucket = Bucket.fromEnv()
+
+// 1. Start: one request, which answers with the upload's id.
+const upload = await bucket.multipart("videos/talk.mp4", { contentType: "video/mp4" })
+upload.uploadId // 'AE9f3c...', keep it
+
+// 2. Send parts, each in whatever request it arrives in, with the id you kept.
+const again = await bucket.multipart("videos/talk.mp4", savedUploadId) // no network call
+const part = await again.uploadPart(1, request.body!, { size: Number(request.headers.get("content-length")) })
+// { partNumber: 1, etag: '"9f3c..."' }
+
+// 3. Finish: join the parts into one file.
+const blob = await again.complete(await again.parts())
+```
+
+`put` already sends a large body in parts for you, in one call. Use `multipart` when the pieces arrive separately: a CLI that sends a 10 GB file one chunk per request, a job that runs over several invocations, or an upload that has to survive a crash and carry on where it stopped. TypeScript only.
+
+`bucket.multipart(path, options)` starts an upload and answers with a handle. `bucket.multipart(path, uploadId)` gets the same handle back in a later request, without a network call; a wrong or finished id fails at the first call that uses it, with `not_found`. The handle has:
+
+| Member | What it does |
+| --- | --- |
+| `path`, `uploadId` | Which upload this is. Store the id to carry on later. |
+| `uploadPart(n, body, { size? })` | Sends part `n`, from 1 to 10000, and answers `{ partNumber, etag }`. Bodies are what `put` takes; a stream needs `size`. Sending a number again replaces that part. |
+| `parts()` | The parts that have landed so far, in order, each with its size. Useful after a crash, to see what is left to send. |
+| `complete(parts, { allowOverwrite?, ifUnchanged? })` | Joins the parts into the file, in part-number order, and answers its record. |
+| `abort()` | Throws the upload and its parts away. |
+
+The start options are how the finished file is stored: `contentType`, `cache`, `metadata`, `downloadAs`, `encoding` and `language`, the same as on [`put`](/docs/blob/bucket/writing#put).
+
+**Every part except the last must be the same size, at least 5 MiB, and the last no larger.** For example, a 12 MiB file can be two parts of 5 MiB and one of 2 MiB, but not 5, 6 and 1. Storage checks this at `complete` and refuses with `invalid_input`; the upload and its parts are kept, so you can send the parts again at the right size and complete once more.
+
+Parts sent as bytes or a `Blob` are retried on a network failure or a 5xx, like the parts `put` sends. A stream is sent once, since it cannot be read twice.
+
+With `allowOverwrite: false`, `complete` refuses with `already_exists` if a file is already at the path, and with `ifUnchanged` it refuses with `conflict` if the file changed. Either way storage throws the upload and its parts away, so start a new one to try again.
+
+Until it is completed or aborted, an upload is invisible to `list` and still costs storage. Abort the ones you give up on, and run [`abortStaleMultipartUploads`](/docs/blob/bucket/deleting#incomplete-multipart-uploads) on a schedule for the rest.
+
+### Signed part URLs
+
+```ts
+// On your server: a link that uploads part 2, and nothing else.
+const link = await bucket.signedUploadUrl("videos/talk.mp4", { uploadId, part: 2, size: chunk.size })
+
+// Anywhere: a CLI, a browser, another server.
+await fetch(link.url, { method: "PUT", headers: link.headers, body: chunk })
+```
+
+A signed upload URL with `uploadId` and `part` lets something else send one part straight to storage, so the bytes never pass through your server. Like every signed URL it lives at most 10 minutes. `size` pins the part's exact length.
+
+The part's etag comes back in the response's `ETag` header. Have the sender report it to your server, or skip that and call `parts()` on your server before `complete`, which lists every part that landed with its etag. `contentType`, `cache`, `metadata`, `allowOverwrite`, `downloadAs`, `encoding` and `language` are refused with `invalid_input` together with `part`: the upload decided those when it started.
 
 ***
 

@@ -1,6 +1,6 @@
 ---
 title: "Large Files"
-description: "Multipart uploads from the browser, with progress, pause, resume, retries and cancel."
+description: "Multipart uploads from the browser, with progress, pause, resume, retries and cancel, and step by step from the server."
 ---
 
 Files under the multipart threshold go up as a single presigned PUT. Files over it are cut into parts, which is what makes pause, resume and per-part retry possible. This page covers where the threshold sits, what changes on each side, and how the browser runs a multipart upload.
@@ -357,6 +357,64 @@ func archive(
 </CodeGroup>
 
 A server `put` uses the same threshold and the same multipart option. Over the threshold it sends four parts at a time, fewer for bodies over about 3 GB to bound the memory held by buffered parts. A failed part cancels the others and aborts the upload rather than leaving billed parts behind. An unknown-length stream with neither a size nor a max size throws `length_required`; see [Streams and unknown lengths](/blob/bucket/writing#streams-and-unknown-lengths).
+
+---
+
+## Step by step from the server
+
+```ts app/api/upload/route.ts
+import { Bucket } from "@upstash/blob"
+
+const bucket = Bucket.fromEnv()
+
+// 1. Start: one request, which answers with the upload's id.
+const upload = await bucket.multipart("videos/talk.mp4", { contentType: "video/mp4" })
+upload.uploadId // 'AE9f3c...', keep it
+
+// 2. Send parts, each in whatever request it arrives in, with the id you kept.
+const again = await bucket.multipart("videos/talk.mp4", savedUploadId) // no network call
+const part = await again.uploadPart(1, request.body!, { size: Number(request.headers.get("content-length")) })
+// { partNumber: 1, etag: '"9f3c..."' }
+
+// 3. Finish: join the parts into one file.
+const blob = await again.complete(await again.parts())
+```
+
+`put` already sends a large body in parts for you, in one call. Use `multipart` when the pieces arrive separately: a CLI that sends a 10 GB file one chunk per request, a job that runs over several invocations, or an upload that has to survive a crash and carry on where it stopped. TypeScript only.
+
+`bucket.multipart(path, options)` starts an upload and answers with a handle. `bucket.multipart(path, uploadId)` gets the same handle back in a later request, without a network call; a wrong or finished id fails at the first call that uses it, with `not_found`. The handle has:
+
+| Member | What it does |
+| --- | --- |
+| `path`, `uploadId` | Which upload this is. Store the id to carry on later. |
+| `uploadPart(n, body, { size? })` | Sends part `n`, from 1 to 10000, and answers `{ partNumber, etag }`. Bodies are what `put` takes; a stream needs `size`. Sending a number again replaces that part. |
+| `parts()` | The parts that have landed so far, in order, each with its size. Useful after a crash, to see what is left to send. |
+| `complete(parts, { allowOverwrite?, ifUnchanged? })` | Joins the parts into the file, in part-number order, and answers its record. |
+| `abort()` | Throws the upload and its parts away. |
+
+The start options are how the finished file is stored: `contentType`, `cache`, `metadata`, `downloadAs`, `encoding` and `language`, the same as on [`put`](/blob/bucket/writing#put).
+
+**Every part except the last must be the same size, at least 5 MiB, and the last no larger.** For example, a 12 MiB file can be two parts of 5 MiB and one of 2 MiB, but not 5, 6 and 1. Storage checks this at `complete` and refuses with `invalid_input`; the upload and its parts are kept, so you can send the parts again at the right size and complete once more.
+
+Parts sent as bytes or a `Blob` are retried on a network failure or a 5xx, like the parts `put` sends. A stream is sent once, since it cannot be read twice.
+
+With `allowOverwrite: false`, `complete` refuses with `already_exists` if a file is already at the path, and with `ifUnchanged` it refuses with `conflict` if the file changed. Either way storage throws the upload and its parts away, so start a new one to try again.
+
+Until it is completed or aborted, an upload is invisible to `list` and still costs storage. Abort the ones you give up on, and run [`abortStaleMultipartUploads`](/blob/bucket/deleting#incomplete-multipart-uploads) on a schedule for the rest.
+
+### Signed part URLs
+
+```ts
+// On your server: a link that uploads part 2, and nothing else.
+const link = await bucket.signedUploadUrl("videos/talk.mp4", { uploadId, part: 2, size: chunk.size })
+
+// Anywhere: a CLI, a browser, another server.
+await fetch(link.url, { method: "PUT", headers: link.headers, body: chunk })
+```
+
+A signed upload URL with `uploadId` and `part` lets something else send one part straight to storage, so the bytes never pass through your server. Like every signed URL it lives at most 10 minutes. `size` pins the part's exact length.
+
+The part's etag comes back in the response's `ETag` header. Have the sender report it to your server, or skip that and call `parts()` on your server before `complete`, which lists every part that landed with its etag. `contentType`, `cache`, `metadata`, `allowOverwrite`, `downloadAs`, `encoding` and `language` are refused with `invalid_input` together with `part`: the upload decided those when it started.
 
 ---
 
