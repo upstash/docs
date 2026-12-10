@@ -1,0 +1,358 @@
+---
+title: "Go Redis Caching and Rate Limiting (Gin, Echo, Fiber)"
+sidebarTitle: "Gin, Echo and Fiber"
+description: "Cache responses and rate limit requests with Redis in Go. One cache-aside helper and redis_rate middleware for Gin, Echo and Fiber, backed by Upstash Redis."
+---
+
+<Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
+</Tip>
+
+This quickstart adds two things to a Go web app, using Upstash Redis through
+[go-redis](https://github.com/redis/go-redis):
+
+- a cache for slow lookups, with a TTL (cache-aside)
+- a rate limiter that allows 10 requests per minute per client IP, with
+  [redis_rate](https://github.com/go-redis/redis_rate)
+
+The cache helper is plain Go and works with any framework. The page shows the
+routes and middleware for [Gin](https://gin-gonic.com),
+[Echo](https://echo.labstack.com) and [Fiber](https://gofiber.io); pick the
+one you use.
+
+## How do I connect a Go web app to Upstash Redis?
+
+Create a Redis database using the [Upstash Console](https://console.upstash.com)
+or [Upstash CLI](https://github.com/upstash/cli). Open the database page, go to
+the **Connect** section and select the **TCP** tab. Copy the connection string:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379
+```
+
+Pass it to `redis.ParseURL` and create one client at startup. The client is a
+connection pool that every request shares; see
+[Connect Your Client](/redis/howto/connect-client#connection-pool-settings)
+for pool settings.
+
+### Project setup
+
+Create a module and add go-redis, redis_rate and your framework:
+
+<CodeGroup>
+
+```shell Gin
+mkdir go-redis-app && cd go-redis-app
+go mod init go-redis-app
+go get github.com/redis/go-redis/v9 github.com/go-redis/redis_rate/v10 github.com/gin-gonic/gin
+```
+
+```shell Echo
+mkdir go-redis-app && cd go-redis-app
+go mod init go-redis-app
+go get github.com/redis/go-redis/v9 github.com/go-redis/redis_rate/v10 github.com/labstack/echo/v5
+```
+
+```shell Fiber
+mkdir go-redis-app && cd go-redis-app
+go mod init go-redis-app
+go get github.com/redis/go-redis/v9 github.com/go-redis/redis_rate/v10 github.com/gofiber/fiber/v3
+```
+
+</CodeGroup>
+
+## How do I cache responses in Redis with Go?
+
+`cached` looks the key up in Redis. On a hit it decodes the stored JSON. On a
+miss, `GET` returns `redis.Nil`, so it calls `load`, stores the result with a
+TTL and returns it. Generics let one helper cache any type that
+`encoding/json` can handle. Save it as `cache.go`:
+
+```go cache.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// cached returns the value stored under key, or calls load, stores its
+// result for ttl and returns it.
+func cached[T any](ctx context.Context, rdb *redis.Client, key string, ttl time.Duration, load func(context.Context) (T, error)) (T, error) {
+	var value T
+
+	data, err := rdb.Get(ctx, key).Bytes()
+	if err == nil {
+		err = json.Unmarshal(data, &value)
+		return value, err
+	}
+	if !errors.Is(err, redis.Nil) {
+		return value, err
+	}
+
+	value, err = load(ctx)
+	if err != nil {
+		return value, err
+	}
+	data, err = json.Marshal(value)
+	if err != nil {
+		return value, err
+	}
+	err = rdb.Set(ctx, key, data, ttl).Err()
+	return value, err
+}
+
+type Product struct {
+	ID    string  `json:"id"`
+	Name  string  `json:"name"`
+	Price float64 `json:"price"`
+}
+
+// loadProduct stands in for a slow database query.
+func loadProduct(ctx context.Context, id string) (Product, error) {
+	select {
+	case <-time.After(300 * time.Millisecond):
+		return Product{ID: id, Name: "Product " + id, Price: 19.99}, nil
+	case <-ctx.Done():
+		return Product{}, ctx.Err()
+	}
+}
+```
+
+When the data changes, delete the key with `rdb.Del(ctx, "product:"+id)` so
+the next request loads the new value instead of waiting for the TTL.
+
+## How do I rate limit a Go API with Redis?
+
+`redis_rate` runs its limit check as a Lua script in Redis, so every instance
+of your app shares one count per key. `redis_rate.PerMinute(10)` allows a
+burst of 10 requests, then one more every 6 seconds. `Allow` returns how many
+requests are left and how long to wait when none are.
+
+Create `main.go` with the rate limit middleware and a route that uses the
+cache:
+
+<CodeGroup>
+
+```go Gin
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis_rate/v10"
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	rdb := redis.NewClient(opt)
+	limiter := redis_rate.NewLimiter(rdb)
+
+	r := gin.Default()
+
+	// Allow 10 requests per minute per client IP.
+	r.Use(func(c *gin.Context) {
+		res, err := limiter.Allow(c, "ip:"+c.ClientIP(), redis_rate.PerMinute(10))
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.Header("X-RateLimit-Remaining", strconv.Itoa(res.Remaining))
+		if res.Allowed == 0 {
+			c.Header("Retry-After", strconv.Itoa(int(res.RetryAfter.Seconds())+1))
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
+			return
+		}
+		c.Next()
+	})
+
+	r.GET("/products/:id", func(c *gin.Context) {
+		id := c.Param("id")
+		product, err := cached(c, rdb, "product:"+id, time.Minute, func(ctx context.Context) (Product, error) {
+			return loadProduct(ctx, id)
+		})
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, product)
+	})
+
+	log.Fatal(r.Run(":8080"))
+}
+```
+
+```go Echo
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/go-redis/redis_rate/v10"
+	"github.com/labstack/echo/v5"
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	rdb := redis.NewClient(opt)
+	limiter := redis_rate.NewLimiter(rdb)
+
+	e := echo.New()
+
+	// Allow 10 requests per minute per client IP.
+	e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			res, err := limiter.Allow(c.Request().Context(), "ip:"+c.RealIP(), redis_rate.PerMinute(10))
+			if err != nil {
+				return err
+			}
+			c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(res.Remaining))
+			if res.Allowed == 0 {
+				c.Response().Header().Set("Retry-After", strconv.Itoa(int(res.RetryAfter.Seconds())+1))
+				return c.JSON(http.StatusTooManyRequests, map[string]string{"error": "too many requests"})
+			}
+			return next(c)
+		}
+	})
+
+	e.GET("/products/:id", func(c *echo.Context) error {
+		id := c.Param("id")
+		product, err := cached(c.Request().Context(), rdb, "product:"+id, time.Minute, func(ctx context.Context) (Product, error) {
+			return loadProduct(ctx, id)
+		})
+		if err != nil {
+			return err
+		}
+		return c.JSON(http.StatusOK, product)
+	})
+
+	if err := e.Start(":8080"); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+```go Fiber
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/go-redis/redis_rate/v10"
+	"github.com/gofiber/fiber/v3"
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	rdb := redis.NewClient(opt)
+	limiter := redis_rate.NewLimiter(rdb)
+
+	app := fiber.New()
+
+	// Allow 10 requests per minute per client IP.
+	app.Use(func(c fiber.Ctx) error {
+		res, err := limiter.Allow(c.Context(), "ip:"+c.IP(), redis_rate.PerMinute(10))
+		if err != nil {
+			return err
+		}
+		c.Set("X-RateLimit-Remaining", strconv.Itoa(res.Remaining))
+		if res.Allowed == 0 {
+			c.Set("Retry-After", strconv.Itoa(int(res.RetryAfter.Seconds())+1))
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "too many requests"})
+		}
+		return c.Next()
+	})
+
+	app.Get("/products/:id", func(c fiber.Ctx) error {
+		id := c.Params("id")
+		product, err := cached(c.Context(), rdb, "product:"+id, time.Minute, func(ctx context.Context) (Product, error) {
+			return loadProduct(ctx, id)
+		})
+		if err != nil {
+			return err
+		}
+		return c.JSON(product)
+	})
+
+	log.Fatal(app.Listen(":8080"))
+}
+```
+
+</CodeGroup>
+
+The limiter keys on the client IP. Behind a load balancer or a platform proxy,
+configure your framework's trusted proxy settings so the IP comes from the
+right forwarding header; otherwise every request may share the proxy's IP and
+one limit. To limit per user or API key instead, pass that as the key.
+
+## Run locally
+
+Start the server with your connection string:
+
+```shell
+REDIS_URL="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379" go run .
+```
+
+Request the same product twice. The first request waits for the 300 ms load,
+the second one comes from Redis:
+
+```shell
+curl -w " %{time_total}s\n" http://localhost:8080/products/42
+# {"id":"42","name":"Product 42","price":19.99} 0.324594s
+
+curl -w " %{time_total}s\n" http://localhost:8080/products/42
+# {"id":"42","name":"Product 42","price":19.99} 0.001942s
+```
+
+Send more requests. After the 10th within a minute, the limiter answers
+`429`:
+
+```shell
+curl -i http://localhost:8080/products/42
+# HTTP/1.1 429 Too Many Requests
+# Retry-After: 6
+# X-Ratelimit-Remaining: 0
+#
+# {"error":"too many requests"}
+```
+
+These timings come from a server in the same region as the database. To
+deploy the app, see [Go on Fly.io](/redis/quickstarts/go-fly); the same
+`Dockerfile` works for all three frameworks.
+
+## Next steps
+
+- [Connect Your Client](/redis/howto/connect-client#go): pool settings for go-redis, and the `redigo` client.
+- [Go on AWS Lambda](/redis/quickstarts/go-aws-lambda): use go-redis from a Lambda function.
+- [QStash with Go](/qstash/quickstarts/go): run slow work in the background instead of in the request.

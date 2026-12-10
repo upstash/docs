@@ -154,6 +154,97 @@ print_r($redis->get("foo"));
 
 ## Go
 
+Go clients connect over TCP with TLS, using a `rediss://` URL. Build the URL
+from your database's endpoint, port and token:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT
+```
+
+For full apps, see the [Go quickstarts](/redis/quickstarts/go-fly).
+
+### go-redis
+
+**Library**: [go-redis](https://github.com/redis/go-redis)
+
+```shell
+go get github.com/redis/go-redis/v9
+```
+
+`redis.ParseURL` reads the URL, and the `rediss://` scheme turns on TLS, so no
+other options are needed:
+
+```go main.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	ctx := context.Background()
+
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		panic(err)
+	}
+	rdb := redis.NewClient(opt)
+	defer rdb.Close()
+
+	if err := rdb.Set(ctx, "foo", "bar", 0).Err(); err != nil {
+		panic(err)
+	}
+
+	value, err := rdb.Get(ctx, "foo").Result()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(value)
+}
+```
+
+#### Connection pool settings
+
+A `redis.Client` is a connection pool and is safe for concurrent use. Create
+it once at startup and share it; never create a client per request. Opening a
+connection costs a TCP and a TLS handshake, about 10 ms from a server in the
+same region, while a command on an open connection takes under 1 ms.
+
+The pool opens connections as it needs them, up to `PoolSize`, which defaults
+to 10 per CPU. Every open connection counts toward your database's
+[concurrent connection limit](/redis/troubleshooting/max_concurrent_connections),
+so set the pool size from how many commands you run at once, not from the
+number of CPUs:
+
+```go
+opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+if err != nil {
+	panic(err)
+}
+
+opt.PoolSize = 20                     // connections kept in the pool
+opt.MaxActiveConns = 40               // hard cap; later callers wait for a free connection
+opt.MinIdleConns = 2                  // keep a few open so requests skip the handshake
+opt.ConnMaxIdleTime = 5 * time.Minute // close connections that sit idle longer
+
+rdb := redis.NewClient(opt)
+```
+
+`rdb.PoolStats()` reports how many connections are open and how often callers
+had to wait for one. Many commands at once can also go in one round trip with
+[`rdb.Pipelined`](https://pkg.go.dev/github.com/redis/go-redis/v9#Client.Pipelined),
+which needs a single connection.
+
+On AWS Lambda and similar platforms, each instance serves one request at a
+time, so a pool of 1 or 2 is enough. See the
+[AWS Lambda quickstart](/redis/quickstarts/go-aws-lambda).
+
+### redigo
+
 **Library**: [redigo](https://github.com/gomodule/redigo)
 
 ```go

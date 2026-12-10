@@ -1,0 +1,190 @@
+---
+title: "Go Redis on AWS Lambda (provided.al2023)"
+sidebarTitle: "AWS Lambda"
+description: "Use Redis from a Go AWS Lambda function on the provided.al2023 runtime: connect to Upstash Redis with go-redis, reuse the client across invocations, and deploy with AWS SAM."
+---
+
+<Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
+</Tip>
+
+This quickstart builds an HTTP Lambda function in Go that counts requests in
+Upstash Redis. It uses [go-redis](https://github.com/redis/go-redis) over TLS
+and [aws-lambda-go](https://github.com/aws/aws-lambda-go), runs on the
+`provided.al2023` runtime on arm64, and deploys with
+[AWS SAM](https://docs.aws.amazon.com/serverless-application-model/).
+
+<Note>
+  The `go1.x` Lambda runtime is retired. Go functions now ship as a binary
+  named `bootstrap` on an OS-only runtime such as `provided.al2023`, which is
+  what this page uses.
+</Note>
+
+### Prerequisites
+
+- [Go](https://go.dev/dl/) 1.22 or newer
+- The [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html), with AWS credentials configured
+
+### Database Setup
+
+Create a Redis database using the [Upstash Console](https://console.upstash.com)
+or [Upstash CLI](https://github.com/upstash/cli). Pick the AWS region where
+your function will run. Open the database page, go to the **Connect** section
+and select the **TCP** tab. Copy the connection string:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379
+```
+
+### Project Setup
+
+```shell
+mkdir go-lambda-upstash && cd go-lambda-upstash
+go mod init go-lambda-upstash
+go get github.com/redis/go-redis/v9 github.com/aws/aws-lambda-go
+```
+
+## How do I use Redis in a Go Lambda function?
+
+Create `main.go`. The handler takes a
+[function URL](https://docs.aws.amazon.com/lambda/latest/dg/urls-configuration.html)
+request, increments a counter and returns the count as JSON:
+
+```go main.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/redis/go-redis/v9"
+)
+
+// Created once per execution environment and reused by every invocation it serves.
+var rdb *redis.Client
+
+func init() {
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		panic(err)
+	}
+	// One invocation at a time per environment: a small pool is enough.
+	opt.PoolSize = 2
+	rdb = redis.NewClient(opt)
+}
+
+func handler(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
+	count, err := rdb.Incr(ctx, "counter").Result()
+	if err != nil {
+		return events.LambdaFunctionURLResponse{StatusCode: http.StatusInternalServerError, Body: err.Error()}, nil
+	}
+
+	body, _ := json.Marshal(map[string]int64{"count": count})
+	return events.LambdaFunctionURLResponse{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       string(body),
+	}, nil
+}
+
+func main() {
+	lambda.Start(handler)
+}
+```
+
+## Should a Go Lambda reuse its Redis client?
+
+Yes. `init` runs once when Lambda starts an execution environment, and the
+environment then handles many invocations one after another. Creating the
+client there means only the cold start pays for the TCP and TLS handshake;
+warm invocations reuse the open connection.
+
+An execution environment handles one invocation at a time, so go-redis's
+default pool of 10 connections per CPU would sit mostly idle. `PoolSize = 2`
+keeps the count low. The number of open connections then follows your
+function's concurrency. If you run thousands of concurrent instances, check
+the connection limit of your [plan](https://upstash.com/pricing/redis), or
+call the [REST API](/redis/features/restapi) over HTTPS instead, which holds
+no connection at all.
+
+## Deploy with AWS SAM
+
+Create `template.yaml`. `BuildMethod: go1.x` tells SAM to build the Go binary
+as `bootstrap`; the function itself runs on `provided.al2023`:
+
+```yaml template.yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+
+Parameters:
+  RedisUrl:
+    Type: String
+    NoEcho: true
+
+Resources:
+  CounterFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: go1.x
+    Properties:
+      CodeUri: .
+      Handler: bootstrap
+      Runtime: provided.al2023
+      Architectures: [arm64]
+      Timeout: 10
+      Environment:
+        Variables:
+          REDIS_URL: !Ref RedisUrl
+      FunctionUrlConfig:
+        AuthType: NONE
+
+Outputs:
+  FunctionUrl:
+    Value: !GetAtt CounterFunctionUrl.FunctionUrl
+```
+
+Build and deploy. `--guided` asks for a stack name and region the first time
+and saves your answers to `samconfig.toml`:
+
+```shell
+sam build
+sam deploy --guided --parameter-overrides RedisUrl="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379"
+```
+
+The `FunctionUrl` output is the public address of the function. Call it a few
+times:
+
+```shell
+curl https://YOUR_FUNCTION_URL_ID.lambda-url.YOUR_REGION.on.aws/
+# {"count":1}
+curl https://YOUR_FUNCTION_URL_ID.lambda-url.YOUR_REGION.on.aws/
+# {"count":2}
+```
+
+`AuthType: NONE` makes the URL public. Use `AWS_IAM` for functions that
+shouldn't be. The connection string becomes a Lambda environment variable,
+which Lambda encrypts at rest. To rotate it without redeploying, keep it in
+AWS Secrets Manager instead.
+
+<Accordion title="Build without SAM">
+  The SAM build is the same as building the binary yourself:
+
+  ```shell
+  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags lambda.norpc -o bootstrap .
+  zip function.zip bootstrap
+  ```
+
+  Upload `function.zip` to a function with runtime `provided.al2023`,
+  architecture `arm64` and handler `bootstrap`. The `lambda.norpc` tag leaves
+  out the RPC code that only the retired `go1.x` runtime used.
+</Accordion>
+
+## Next steps
+
+- [Go web frameworks](/redis/quickstarts/go-gin-echo-fiber): caching and rate limiting in Gin, Echo and Fiber.
+- [Connect Your Client](/redis/howto/connect-client#go): go-redis pool settings.
+- [QStash with Go](/qstash/quickstarts/go): call your Lambda function from a queue or on a cron schedule.
