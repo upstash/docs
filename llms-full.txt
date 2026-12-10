@@ -89883,6 +89883,110 @@ func main() {
 }
 ```
 
+## Rust
+
+Rust clients connect over TCP with TLS, using a `rediss://` URL. Build the URL
+from your database's endpoint, port and token:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT
+```
+
+For a full app, see the [Rust quickstarts](/docs/redis/quickstarts/rust-axum).
+
+### redis-rs
+
+**Library**: [redis-rs](https://github.com/redis-rs/redis-rs)
+
+TLS is behind Cargo features. `tokio-rustls-comp` adds TLS for the Tokio
+runtime, `tls-rustls-webpki-roots` bundles the root certificates (so the app
+also works in slim containers with no CA bundle), and `connection-manager`
+adds a connection that reconnects by itself:
+
+```toml Cargo.toml
+[dependencies]
+redis = { version = "1.8", features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
+rustls = "0.23"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust src/main.rs
+use redis::AsyncCommands;
+
+#[tokio::main]
+async fn main() -> redis::RedisResult<()> {
+    // Pick the crypto backend for TLS once, before the first connection.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("could not install the rustls crypto provider");
+
+    let client = redis::Client::open("rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT")?;
+
+    // A ConnectionManager reconnects on its own and is cheap to clone,
+    // so create one at startup and share it across tasks.
+    let mut con = client.get_connection_manager().await?;
+
+    let _: () = con.set("foo", "bar").await?;
+    let value: String = con.get("foo").await?;
+    println!("{value}");
+    Ok(())
+}
+```
+
+<Note>
+  Without the `install_default()` call, rustls panics with "Could not
+  automatically determine the process-level CryptoProvider". To use OpenSSL
+  instead of rustls, replace the TLS features with `tokio-native-tls-comp` and
+  drop the `rustls` dependency and the `install_default()` call.
+</Note>
+
+You don't need a connection pool. A `ConnectionManager` multiplexes every
+command over one TLS connection, and clones share that connection, so pass a
+clone to each task or request handler. If you need several connections, for
+example for blocking commands such as `BLPOP`, enable the `bb8` feature and use
+the `bb8` pool.
+
+### fred
+
+**Library**: [fred](https://github.com/aembke/fred.rs)
+
+fred turns on TLS when the URL starts with `rediss://` and one of its TLS
+features is enabled:
+
+```toml Cargo.toml
+[dependencies]
+fred = { version = "10", features = ["enable-rustls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust src/main.rs
+use fred::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    let config = Config::from_url("rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT")?;
+    let pool = Builder::from_config(config).build_pool(4)?;
+    pool.init().await?;
+
+    let _: () = pool.set("foo", "bar", None, None, false).await?;
+    let value: String = pool.get("foo").await?;
+    println!("{value}");
+
+    pool.quit().await?;
+    Ok(())
+}
+```
+
+`build_pool(4)` opens four connections and sends commands to them round-robin.
+Use `build()` instead for a single client.
+
+### Rust on serverless and edge runtimes
+
+Cloudflare Workers and other WebAssembly runtimes can't open raw TCP
+connections the way these clients need. There, call the
+[Upstash REST API](/docs/redis/features/restapi) over HTTPS instead. See
+[Rust on Cloudflare Workers](/docs/redis/quickstarts/rust-cloudflare-workers).
+
 # Connect with @upstash/redis
 Source: https://upstash.com/docs/redis/howto/connect-with-upstash-redis
 
@@ -92844,6 +92948,9 @@ We believe that Upstash is the best storage for your Lambda Functions because:
 - [Upstash Redis with AWS Lambda (Python)](https://upstash.com/docs/redis/quickstarts/python-aws-lambda.md): Deploy a Python AWS Lambda function with the AWS CDK that uses Upstash Redis through upstash-redis to keep a counter.
 - [Upstash Redis with Railway](https://upstash.com/docs/redis/quickstarts/railway.md): Connect a Railway service to Upstash Redis with any standard Redis client by setting REDIS_URL, or move an existing app off a Railway Redis service.
 - [Upstash Redis with Render](https://upstash.com/docs/redis/quickstarts/render.md): Connect a Render Web Service, Background Worker or Cron Job to Upstash Redis with any standard Redis client by setting REDIS_URL.
+- [Rust Redis on AWS Lambda (cargo-lambda)](https://upstash.com/docs/redis/quickstarts/rust-aws-lambda.md): Use Redis from a Rust AWS Lambda function: connect to Upstash Redis with redis-rs, reuse the connection across invocations, and build and deploy with cargo-lambda.
+- [Rust Redis with Axum and Fly.io (redis-rs)](https://upstash.com/docs/redis/quickstarts/rust-axum.md): Use Redis from Rust: build an Axum app that caches responses, counts visits and rate limits requests in Upstash Redis with redis-rs, then deploy it to Fly.io.
+- [Rust Redis on Cloudflare Workers (workers-rs)](https://upstash.com/docs/redis/quickstarts/rust-cloudflare-workers.md): Use Redis from a Rust Cloudflare Worker: call the Upstash Redis REST API with fetch from workers-rs, run single commands and pipelines, then deploy with Wrangler.
 - [Upstash Redis with SST](https://upstash.com/docs/redis/quickstarts/sst.md): Deploy an SST app on AWS that connects to Upstash Redis with @upstash/redis and keeps a counter.
 - [Upstash Redis with Supabase Edge Functions](https://upstash.com/docs/redis/quickstarts/supabase.md): Use Upstash Redis from Supabase Edge Functions to keep a hash of function invocation counts per region.
 - [Upstash Redis with Vercel Functions (App Router)](https://upstash.com/docs/redis/quickstarts/vercel-functions-app-router.md): Connect Vercel Functions in a Next.js App Router project to Upstash Redis with @upstash/redis, then deploy the counter example to Vercel.
