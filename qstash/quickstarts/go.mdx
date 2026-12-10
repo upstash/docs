@@ -1,0 +1,205 @@
+---
+title: "QStash with Go: Background Jobs and Cron Schedules"
+sidebarTitle: "Go"
+description: "Run background jobs and cron schedules from Go with QStash and the qstash-go SDK: publish a message, verify the signature in a net/http handler, and test locally with the QStash dev server."
+---
+
+This quickstart builds a Go service that hands slow work to
+[QStash](/qstash/overall/getstarted) instead of doing it in the request. The
+service publishes a job with the [qstash-go](https://github.com/upstash/qstash-go)
+SDK, and QStash calls the service back over HTTPS to run it, retrying if the
+call fails. A cron schedule calls the same endpoint every day.
+
+It uses only the standard library's `net/http`, so it runs on any host that
+gives your app a public URL: a VM, a container platform, Kubernetes or a
+serverless function.
+
+<Note>
+  qstash-go is marked experimental: its API may change between versions.
+</Note>
+
+### Prerequisites
+
+- [Go](https://go.dev/dl/) 1.22 or newer
+- A QStash token and signing keys from the **QStash** page of the
+  [Upstash Console](https://console.upstash.com/qstash). To try the code
+  before you deploy, the [QStash dev server](/qstash/howto/local-development)
+  gives you local ones.
+
+### Project Setup
+
+```shell
+mkdir qstash-go-app && cd qstash-go-app
+go mod init qstash-go-app
+go get github.com/upstash/qstash-go
+```
+
+## How do I publish and receive QStash messages in Go?
+
+Create `main.go`. `POST /enqueue` publishes a job, and QStash delivers it to
+`POST /process`:
+
+```go main.go
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/upstash/qstash-go"
+)
+
+func main() {
+	// Reads QSTASH_TOKEN (and QSTASH_URL, if set).
+	client := qstash.NewClientWithEnv()
+	// Reads QSTASH_CURRENT_SIGNING_KEY and QSTASH_NEXT_SIGNING_KEY.
+	receiver := qstash.NewReceiverWithEnv()
+
+	// The public address of this app, such as https://my-app.example.com.
+	baseURL := os.Getenv("BASE_URL")
+
+	// Enqueue a job: QStash calls POST /process with the body, retrying on failure.
+	http.HandleFunc("POST /enqueue", func(w http.ResponseWriter, r *http.Request) {
+		res, err := client.PublishJSON(qstash.PublishJSONOptions{
+			Url:  baseURL + "/process",
+			Body: map[string]any{"email": "user@example.com", "template": "welcome"},
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"messageId": res.MessageId})
+	})
+
+	// QStash delivers the job here. Reject anything without a valid signature.
+	http.HandleFunc("POST /process", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		err = receiver.Verify(qstash.VerifyOptions{
+			Signature: r.Header.Get("Upstash-Signature"),
+			Body:      string(body),
+			Url:       baseURL + "/process",
+		})
+		if err != nil {
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
+		}
+
+		var job struct {
+			Email    string `json:"email"`
+			Template string `json:"template"`
+		}
+		if err := json.Unmarshal(body, &job); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		log.Printf("sending %q email to %s (message %s)", job.Template, job.Email, r.Header.Get("Upstash-Message-Id"))
+		w.WriteHeader(http.StatusOK)
+	})
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	log.Fatal(http.ListenAndServe(":"+port, nil))
+}
+```
+
+`/process` is a public URL, so anyone could call it. `receiver.Verify` checks
+the JWT in the `Upstash-Signature` header against your signing keys, the raw
+body and the URL QStash called. Any request that QStash didn't sign gets a
+`401`. Verify the body before parsing it, and pass the bytes exactly as they
+arrived.
+
+A `2xx` response tells QStash the job is done. Any other status, or a timeout,
+makes QStash retry the call later. See
+[Handling failures](/qstash/howto/handling-failures) for retries and the
+dead letter queue.
+
+## Run it with the QStash dev server
+
+Start the dev server in one terminal:
+
+```shell
+npx @upstash/qstash-cli dev -port=8081
+```
+
+It prints `QSTASH_URL`, `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY` and
+`QSTASH_NEXT_SIGNING_KEY`. Export them in a second terminal, then start the
+app. The dev server runs on your machine, so it can call `localhost`:
+
+```shell
+export QSTASH_URL=... QSTASH_TOKEN=... QSTASH_CURRENT_SIGNING_KEY=... QSTASH_NEXT_SIGNING_KEY=...
+BASE_URL=http://127.0.0.1:9090 PORT=9090 go run .
+```
+
+Enqueue a job:
+
+```shell
+curl -X POST http://127.0.0.1:9090/enqueue
+# {"messageId":"msg_..."}
+```
+
+A moment later the app logs the delivery:
+
+```text
+sending "welcome" email to user@example.com (message msg_...)
+```
+
+A request without a signature is rejected:
+
+```shell
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:9090/process -d '{}'
+# 401
+```
+
+## How do I schedule a cron job in Go with QStash?
+
+A schedule publishes the same message on a cron expression. Create it once,
+for example from a setup script or a deploy step:
+
+```go
+client := qstash.NewClientWithEnv()
+
+// Call POST /process every day at 03:00 UTC.
+scheduleID, err := client.Schedules().CreateJSON(qstash.ScheduleJSONOptions{
+	Destination: os.Getenv("BASE_URL") + "/process",
+	Cron:        "0 3 * * *",
+	Body:        map[string]any{"email": "admin@example.com", "template": "daily-report"},
+})
+if err != nil {
+	panic(err)
+}
+fmt.Println("created schedule", scheduleID)
+```
+
+Each run arrives at `/process` signed like any other message, so the handler
+above runs it without changes. See [Schedules](/qstash/features/schedules) for
+the cron syntax and time zones.
+
+## Deploy
+
+Deploy the app to any host and set five environment variables:
+
+- `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY`
+  from the [Upstash Console](https://console.upstash.com/qstash)
+- `BASE_URL`, the public HTTPS address of the app, such as
+  `https://my-app.example.com`
+- `PORT`, if your host doesn't set it
+
+Without `QSTASH_URL`, the SDK uses the EU region. If your QStash user is in
+the US region, set `QSTASH_URL` too; see [Multi-region](/qstash/howto/multi-region). QStash
+can't reach `localhost`, so to test against the real QStash before you
+deploy, use a [local tunnel](/qstash/howto/local-tunnel).
+
+## Next steps
+
+- [Go on Fly.io](/redis/quickstarts/go-fly): a `Dockerfile` and Fly.io deploy for a Go app.
+- [Receiving messages](/qstash/howto/receiving): what QStash sends and how signing works.
+- [Upstash Workflow](/workflow/getstarted): run several steps with retries as one durable job.

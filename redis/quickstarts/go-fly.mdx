@@ -1,0 +1,181 @@
+---
+title: "Go Redis on Fly.io (go-redis)"
+sidebarTitle: "Fly.io"
+description: "Use Redis from Go: build a net/http server that counts visits in Upstash Redis with go-redis, then deploy it to Fly.io in a small Docker image."
+---
+
+<Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
+</Tip>
+
+This quickstart builds a Go web server with the standard library's `net/http`
+that counts visits in Upstash Redis through
+[go-redis](https://github.com/redis/go-redis), then deploys it to
+[Fly.io](https://fly.io). It reads the connection string from `REDIS_URL`, so
+the same binary runs locally, on Fly.io or on any host that runs a container.
+
+For caching and rate limiting in Gin, Echo or Fiber, see
+[Go web frameworks](/redis/quickstarts/go-gin-echo-fiber).
+
+## How do I connect Go to Upstash Redis?
+
+Create a Redis database using the [Upstash Console](https://console.upstash.com)
+or [Upstash CLI](https://github.com/upstash/cli). Pick the region closest to
+where your app will run. Open the database page, go to the **Connect** section
+and select the **TCP** tab. Copy the connection string. It looks like this:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379
+```
+
+The `rediss://` scheme means TLS, which every Upstash database requires.
+`redis.ParseURL` turns it into client options with TLS on. See
+[Connect Your Client](/redis/howto/connect-client#go) for pool settings and the
+`redigo` client.
+
+### Project setup
+
+```shell
+mkdir go-fly-upstash && cd go-fly-upstash
+go mod init go-fly-upstash
+go get github.com/redis/go-redis/v9
+```
+
+## Count visits with go-redis
+
+Create `main.go`. The client is created once in `main` and shared by every
+request: a `redis.Client` is a pool of connections and is safe for concurrent
+use.
+
+```go main.go
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	rdb := redis.NewClient(opt)
+
+	http.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		count, err := rdb.Incr(r.Context(), "visits").Result()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "Hello, visitor number %d!\n", count)
+	})
+
+	// Fly.io calls this to check the app is up and can reach Redis.
+	http.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if err := rdb.Ping(r.Context()).Err(); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok")
+	})
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	log.Printf("listening on :%s", port)
+	log.Fatal(http.ListenAndServe(":"+port, nil))
+}
+```
+
+`INCR` creates the key at 0 if it doesn't exist and adds 1 in a single atomic
+command, so concurrent requests never lose a count. The `r.Context()` passed to
+each command cancels it when the client disconnects.
+
+## Run locally
+
+Start the server with your connection string:
+
+```shell
+REDIS_URL="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379" go run .
+```
+
+```shell
+curl http://localhost:8080/
+# Hello, visitor number 1!
+
+curl http://localhost:8080/
+# Hello, visitor number 2!
+
+curl http://localhost:8080/healthz
+# ok
+```
+
+## How do I deploy a Go Redis app to Fly.io?
+
+Add a `Dockerfile`. The first stage builds a static binary, the second one runs
+it in a distroless image, which includes the CA certificates TLS needs:
+
+```dockerfile Dockerfile
+FROM golang:1 AS builder
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /server .
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=builder /server /server
+ENV PORT=8080
+EXPOSE 8080
+CMD ["/server"]
+```
+
+Create the Fly.io app without deploying yet, then store the connection string
+as a secret, since it contains your token:
+
+```shell
+fly launch --no-deploy
+fly secrets set REDIS_URL="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379"
+```
+
+`fly launch` finds the `Dockerfile` and writes a `fly.toml` with
+`internal_port = 8080`. When it asks for a region, pick the one closest to your
+database, since every Redis command is a round trip between the two. To have
+Fly.io use the health check, add it to `fly.toml`:
+
+```toml fly.toml
+[[http_service.checks]]
+  grace_period = "10s"
+  interval = "30s"
+  method = "GET"
+  path = "/healthz"
+  timeout = "5s"
+```
+
+Deploy:
+
+```shell
+fly deploy
+```
+
+Open `https://<your-app-name>.fly.dev/` to check it.
+
+<Info>
+  Fly.io also offers Upstash Redis databases created from the Fly CLI with
+  `fly redis create`. Those are reachable only from your Fly organization's
+  private network and give you a `redis://` URL (TLS is not used inside the
+  private network). The code above works with that URL as is. See the
+  [Fly.io quickstart](/redis/quickstarts/fly) for details.
+</Info>
+
+## Next steps
+
+- [Go web frameworks](/redis/quickstarts/go-gin-echo-fiber): cache responses and rate limit routes in Gin, Echo and Fiber.
+- [Go on AWS Lambda](/redis/quickstarts/go-aws-lambda): use go-redis from a Lambda function on the `provided.al2023` runtime.
+- [QStash with Go](/qstash/quickstarts/go): run background jobs and cron schedules from a Go app.
