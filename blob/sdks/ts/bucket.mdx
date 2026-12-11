@@ -1,6 +1,6 @@
 ---
 title: "Bucket API"
-description: "Every Bucket method in @upstash/blob: put, get, info, list, copy, move, del, signed URLs and multipart cleanup."
+description: "Every Bucket method in @upstash/blob: put, get, serve, info, list, copy, move, del, signed URLs and multipart uploads."
 ---
 
 The `Bucket` methods, their TypeScript options and what they return. Each section links to the concept page with the behaviour and defaults.
@@ -42,6 +42,12 @@ Every option is optional. Behaviour and defaults are on [Writing](/blob/bucket/w
 | `size` | `number` | The exact length in bytes, for a stream whose size is not otherwise known. |
 | `allowOverwrite` | `boolean` | `false` refuses the write if something is already at the path. See [Conditional writes](/blob/bucket/writing#conditional-writes). |
 | `ifUnchanged` | `string` | An etag. The write fails with `conflict` if the object changed since you read it. |
+| `sha256` | `string \| ArrayBuffer \| Uint8Array` | The body's SHA-256, as 64 hex characters or the 32 bytes. A body that does not match is refused with `checksum_mismatch`. See [Checksums](/blob/bucket/writing#checksums). |
+| `sha1` | `string \| ArrayBuffer \| Uint8Array` | The body's SHA-1, as 40 hex characters or the 20 bytes. One digest per write. |
+| `md5` | `string \| ArrayBuffer \| Uint8Array` | The body's MD5, as 32 hex characters or the 16 bytes. One digest per write. |
+| `downloadAs` | `string` | Stored as `Content-Disposition: attachment` with this filename. See [Download name, compression and language](/blob/bucket/writing#download-name-compression-and-language). |
+| `encoding` | `string` | The `Content-Encoding` the bytes are already in, such as `'gzip'`. The SDK does not compress. |
+| `language` | `string` | The `Content-Language`, such as `'en'`. |
 | `multipart` | `boolean \| Size` | Where a body stops being one PUT. See [Large bodies](/blob/bucket/writing#large-bodies). |
 
 The result is a [`CompletedBlob`](#records):
@@ -98,7 +104,24 @@ await bucket.put("export.csv", stream, { maxSize: "10mb" })
 await bucket.put("export.csv", stream, { size: 5000 })
 ```
 
-A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/blob/bucket/writing#streams-and-unknown-lengths).
+A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/blob/bucket/writing#streams-and-unknown-lengths). One that ends short of `size`, or runs past it, throws `invalid_input` and nothing is stored. The stream has to end: `put` reads it to its end to know nothing follows the declared bytes, so a stream you write yourself must be closed without waiting for `put` to return.
+
+On Cloudflare Workers a request body goes straight through the same way, without being buffered. Pass the `Request` itself, or its body with the length it declared:
+
+```ts src/index.ts
+import { Bucket } from "@upstash/blob"
+
+export default {
+  async fetch(request: Request, env: { UPSTASH_BLOB_TOKEN: string }) {
+    const bucket = new Bucket({ token: env.UPSTASH_BLOB_TOKEN })
+    const size = Number(request.headers.get("content-length"))
+    if (!request.body || !size) return new Response("send a body with a content-length", { status: 411 })
+
+    const blob = await bucket.put("uploads/latest.bin", request.body, { size, maxSize: "100mb" })
+    return Response.json({ size: blob.size })
+  },
+}
+```
 
 ---
 
@@ -167,6 +190,9 @@ const moved = await bucket.move("tmp/9f3c", "reports/q3.pdf", { contentType: "ap
 | `contentType` | `string` | What the destination is stored as. |
 | `cache` | `CacheOption` | The `Cache-Control` the destination is stored with. |
 | `metadata` | `Record<string, string>` | Replaces the metadata outright. |
+| `downloadAs` | `string` | The filename the destination downloads as. |
+| `encoding` | `string` | The `Content-Encoding` of the destination. |
+| `language` | `string` | The `Content-Language` of the destination. |
 
 What carries over from the source is on [copy and move](/blob/bucket/writing#copy-and-move).
 
@@ -198,15 +224,25 @@ Returns `{ url: string, headers: Record<string, string>, expiresAt: Date }`. Sen
 | `metadata` | `Record<string, string>` | Written as `x-amz-meta-*`, under the same rules as `put`. |
 | `size` | `Size` | Pins the body's exact length. |
 | `allowOverwrite` | `boolean` | `false` refuses the upload if something is already at the path. |
+| `downloadAs` | `string` | Stored as `Content-Disposition: attachment` with this filename. |
+| `encoding` | `string` | The `Content-Encoding` the upload's bytes are in. |
+| `language` | `string` | The `Content-Language` of the object. |
+| `uploadId` | `string` | With `part`: the multipart upload the part belongs to. |
+| `part` | `number` | With `uploadId`: sign one part, 1 to 10000, instead of a whole object. Only `expiresIn` and `size` go with it. |
 
-Defaults and lifetimes are on [Signed upload URLs](/blob/bucket/writing#signed-upload-urls).
+```ts
+const link = await bucket.signedUploadUrl("videos/talk.mp4", { uploadId: upload.uploadId, part: 2, size: chunk.size })
+await fetch(link.url, { method: "PUT", headers: link.headers, body: chunk })
+```
+
+Defaults and lifetimes are on [Signed upload URLs](/blob/bucket/writing#signed-upload-urls), part URLs on [Signed part URLs](/blob/uploads/large-files#signed-part-urls).
 
 ---
 
 ## get
 
 ```ts
-get(path: string): Promise<BlobDownload>
+get(path: string, options?: GetOptions): Promise<BlobDownload>
 ```
 
 ```ts
@@ -228,6 +264,51 @@ const buffer = await new Response((await bucket.get("img/1.png")).body).arrayBuf
 
 A missing object throws `not_found`. See [get](/blob/bucket/reading#get).
 
+```ts
+const part = await bucket.get("videos/intro.mp4", { range: request.headers.get("range") })
+part.range  // { offset: 0, length: 1024 } when storage answered with part of the object
+part.size   // the whole object
+```
+
+| `GetOptions` | Type | Description |
+| --- | --- | --- |
+| `range` | `{ offset: number; length?: number } \| { suffix: number } \| string \| null` | Bytes from `offset`, the last `suffix` bytes, or a `Range` header value. |
+| `ifNoneMatch` | `string \| null` | Throws `not_modified` when an etag matches. |
+| `ifModifiedSince` | `Date \| null` | Throws `not_modified` when unchanged since. |
+| `ifMatch` | `string \| null` | Throws `conflict` when no etag matches. |
+| `ifUnmodifiedSince` | `Date \| null` | Throws `conflict` when changed since. |
+
+`range_not_satisfiable` is thrown for a range that starts at or past the end. Behaviour and edge cases are on [Part of an object, or only if it changed](/blob/bucket/reading#part-of-an-object-or-only-if-it-changed). To answer a browser with the file, use [`serve`](#serve) instead.
+
+An object stored with an `encoding` comes back as stored, still compressed, with `encoding` set. See [Stored encodings](/blob/bucket/reading#stored-encodings).
+
+---
+
+## serve
+
+```ts
+serve(request: Request, path: string, options?: ServeOptions): Promise<Response>
+```
+
+```ts app/files/[...path]/route.ts
+import { bucket } from "@/lib/blob"
+
+export async function GET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
+  const user = await getUser(request) // your own auth
+  if (!user) return new Response("Unauthorized", { status: 401 })
+  return bucket.serve(request, `users/${user.id}/${(await params).path.join("/")}`)
+}
+```
+
+Answers ranges (206, 416), `If-Range`, conditional requests (304, 412), HEAD and other methods (405), with the headers the file was stored with. A missing file is a 404 `Response`; other storage errors throw.
+
+| `ServeOptions` | Type | Description |
+| --- | --- | --- |
+| `headers` | `HeadersInit` | Added to every response, replacing a header of the same name. |
+| `downloadAs` | `string` | Answers with `Content-Disposition: attachment` and this filename. |
+
+What each request gets is on [serve](/blob/bucket/reading#serve).
+
 ---
 
 ## info and exists
@@ -245,6 +326,10 @@ info.etag         // '"9f3c..."'
 info.contentType  // 'application/pdf'
 info.metadata     // { owner: 'u7' }
 info.uploadedAt   // Date
+info.downloadAs   // 'q3.pdf', when stored with downloadAs
+info.encoding     // 'gzip', when stored with encoding
+info.language     // 'en', when stored with language
+info.sha256       // hex, when written with sha256 (sha1 likewise)
 
 if (await bucket.exists("avatars/u7.png")) {
   // ...
@@ -272,13 +357,19 @@ do {
 } while (cursor)
 ```
 
-Returns `{ blobs: BlobObject[], cursor: string | undefined }`.
+Returns `{ blobs: BlobObject[], folders: string[], cursor: string | undefined }`.
 
 | Option | Type | Description |
 | --- | --- | --- |
 | `prefix` | `string` | Only keys starting with this. |
 | `limit` | `number` | Page size. |
 | `cursor` | `string` | The `cursor` from the previous page. |
+| `delimiter` | `string` | Usually `'/'`. Keys past the next delimiter come back once each in `folders` instead of in `blobs`. |
+
+```ts
+const { blobs, folders } = await bucket.list({ prefix: "photos/", delimiter: "/" })
+// folders: ['photos/2025/', 'photos/2026/']
+```
 
 Defaults and paging are on [list](/blob/bucket/reading#list).
 
@@ -357,6 +448,54 @@ try {
 
 ---
 
+## multipart
+
+```ts
+multipart(path: string, options?: StartMultipartOptions): Promise<MultipartHandle>
+multipart(path: string, uploadId: string): Promise<MultipartHandle>
+
+interface MultipartHandle {
+  readonly path: string
+  readonly uploadId: string
+  uploadPart(partNumber: number, body: PutBody, options?: { size?: number }): Promise<UploadedPart>
+  parts(): Promise<Array<UploadedPart & { size: number }>>
+  complete(parts: readonly UploadedPart[], options?: CompleteMultipartOptions): Promise<CompletedBlob>
+  abort(): Promise<void>
+}
+
+interface UploadedPart {
+  partNumber: number
+  etag: string
+}
+```
+
+```ts
+const upload = await bucket.multipart("videos/talk.mp4", { contentType: "video/mp4" })
+await upload.uploadPart(1, firstChunk)
+
+// In a later job:
+const again = await bucket.multipart("videos/talk.mp4", savedUploadId)
+await again.uploadPart(2, lastChunk)
+const parts = await again.parts() // keep this list: a retried complete needs it
+const blob = await again.complete(parts)
+```
+
+| `StartMultipartOptions` | Type | Description |
+| --- | --- | --- |
+| `contentType` | `string` | What the finished object is stored as. Default `application/octet-stream`. |
+| `cache` | `CacheOption` | Its `Cache-Control`. |
+| `metadata` | `Record<string, string>` | Custom key-value pairs. |
+| `downloadAs`, `encoding`, `language` | `string` | As on `put`. |
+
+| `CompleteMultipartOptions` | Type | Description |
+| --- | --- | --- |
+| `allowOverwrite` | `boolean` | `false` refuses with `already_exists` if something is at the path. |
+| `ifUnchanged` | `string` | An etag; refuses with `conflict` if the object changed. |
+
+The part size rule, retries and what a refused completion leaves behind are on [Step by step from the server](/blob/uploads/large-files#step-by-step-from-the-server).
+
+---
+
 ## Multipart cleanup
 
 ```ts
@@ -398,9 +537,9 @@ Four record types come back from the SDK. They nest. What each field means is on
 | Type | Fields | Returned by |
 | --- | --- | --- |
 | `BlobObject` | `path`, `url?`, `versionedUrl?`, `size`, `etag`, `uploadedAt` | `list()`, `copy()`, `move()`, `updateJson()` |
-| `CompletedBlob` | `BlobObject` plus `contentType` | `put()`, `onUploadComplete`, a finished browser upload |
-| `BlobInfo` | `BlobObject` plus `contentType` and `metadata` | `info()` |
-| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` | `get()` |
+| `CompletedBlob` | `BlobObject` plus `contentType` | `put()`, `multipart().complete()`, `onUploadComplete`, a finished browser upload |
+| `BlobInfo` | `BlobObject` plus `contentType`, `metadata`, and when stored `downloadAs`, `encoding`, `language`, `sha256`, `sha1` | `info()` |
+| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` and `range?: { offset: number; length: number }` | `get()` |
 
 | Field | Type |
 | --- | --- |
@@ -412,5 +551,7 @@ Four record types come back from the SDK. They nest. What each field means is on
 | `uploadedAt` | `Date` |
 | `contentType` | `string` |
 | `metadata` | `Record<string, string>` |
+| `downloadAs`, `encoding`, `language` | `string \| undefined` |
+| `sha256`, `sha1` | `string \| undefined`, hex |
 
 All four are exported as types from `@upstash/blob`.
