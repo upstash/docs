@@ -1,0 +1,306 @@
+---
+title: "Rust Redis with Axum and Fly.io (redis-rs)"
+sidebarTitle: "Axum on Fly.io"
+description: "Use Redis from Rust: build an Axum app that caches responses, counts visits and rate limits requests in Upstash Redis with redis-rs, then deploy it to Fly.io."
+---
+
+<Tip>
+  If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
+</Tip>
+
+This quickstart builds an [Axum](https://github.com/tokio-rs/axum) web server
+that uses Upstash Redis through [redis-rs](https://github.com/redis-rs/redis-rs),
+the most widely used Rust Redis client. The server keeps one TLS connection to
+Redis and uses it to:
+
+- cache slow lookups with a TTL (cache-aside)
+- count visits with `INCR`
+- rate limit a route per client IP
+
+It reads the connection string from `REDIS_URL`, so the same binary runs
+locally, on [Fly.io](https://fly.io) or on any host that runs a container.
+
+<Note>
+  On Cloudflare Workers, use the REST API instead of a TCP client. See
+  [Rust on Cloudflare Workers](/redis/quickstarts/rust-cloudflare-workers).
+</Note>
+
+## How do I connect Rust to Upstash Redis?
+
+Create a Redis database using the [Upstash Console](https://console.upstash.com)
+or [Upstash CLI](https://github.com/upstash/cli). Open the database page, go to
+the **Connect** section and select the **TCP** tab. Copy the connection string.
+It looks like this:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379
+```
+
+The `rediss://` scheme means TLS, which every Upstash database requires. See
+[Connect Your Client](/redis/howto/connect-client#rust) for what each part
+means and for the `fred` client.
+
+### Project setup
+
+Create a new binary crate:
+
+```shell
+cargo new axum-upstash && cd axum-upstash
+```
+
+Replace the `[dependencies]` section of `Cargo.toml`:
+
+```toml Cargo.toml
+[dependencies]
+axum = "0.8"
+redis = { version = "1.8", features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
+rustls = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+```
+
+The redis-rs features matter:
+
+- `tokio-rustls-comp` adds async support on Tokio with TLS through rustls.
+- `tls-rustls-webpki-roots` bundles the root certificates, so TLS works in a
+  slim container that has no CA bundle.
+- `connection-manager` adds `ConnectionManager`, a connection that reconnects
+  by itself.
+
+## How do I cache responses in Redis from Axum?
+
+Replace `src/main.rs`:
+
+```rust src/main.rs
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use redis::{AsyncCommands, aio::ConnectionManager};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Product {
+    id: String,
+    name: String,
+    price: f64,
+}
+
+#[derive(Serialize)]
+struct ProductResponse {
+    source: &'static str,
+    data: Product,
+}
+
+type AppError = (StatusCode, String);
+
+fn internal_error(err: impl std::fmt::Display) -> AppError {
+    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+// Stand-in for a slow database or third-party API
+async fn get_product_from_db(id: &str) -> Product {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Product {
+        id: id.to_string(),
+        name: format!("Product {id}"),
+        price: 19.99,
+    }
+}
+
+async fn get_product(
+    State(mut redis): State<ConnectionManager>,
+    Path(id): Path<String>,
+) -> Result<Json<ProductResponse>, AppError> {
+    let key = format!("product:{id}");
+
+    let cached: Option<String> = redis.get(&key).await.map_err(internal_error)?;
+    if let Some(json) = cached {
+        let data = serde_json::from_str(&json).map_err(internal_error)?;
+        return Ok(Json(ProductResponse { source: "cache", data }));
+    }
+
+    let product = get_product_from_db(&id).await;
+    let json = serde_json::to_string(&product).map_err(internal_error)?;
+    let _: () = redis.set_ex(&key, json, 60).await.map_err(internal_error)?;
+
+    Ok(Json(ProductResponse {
+        source: "database",
+        data: product,
+    }))
+}
+
+async fn count_visit(State(mut redis): State<ConnectionManager>) -> Result<String, AppError> {
+    let count: i64 = redis.incr("visits", 1).await.map_err(internal_error)?;
+    Ok(format!("Hello, visitor number {count}!"))
+}
+
+/// Fixed window rate limit: allows `limit` requests per `window_secs` for each id.
+async fn is_allowed(
+    redis: &mut ConnectionManager,
+    id: &str,
+    limit: i64,
+    window_secs: i64,
+) -> redis::RedisResult<bool> {
+    let key = format!("ratelimit:{id}");
+    let (count,): (i64,) = redis::pipe()
+        .atomic()
+        .incr(&key, 1)
+        .expire(&key, window_secs)
+        .arg("NX") // start the window on the first request only
+        .ignore()
+        .query_async(redis)
+        .await?;
+    Ok(count <= limit)
+}
+
+async fn limited(
+    State(mut redis): State<ConnectionManager>,
+    headers: HeaderMap,
+) -> Result<&'static str, AppError> {
+    // Fly.io puts the client's IP address in the Fly-Client-IP header.
+    let ip = headers
+        .get("fly-client-ip")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("anonymous");
+
+    if !is_allowed(&mut redis, ip, 10, 60).await.map_err(internal_error)? {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "Too many requests".to_string()));
+    }
+    Ok("You are within the limit.")
+}
+
+#[tokio::main]
+async fn main() {
+    // Pick the crypto backend for TLS once, before the first connection.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("could not install the rustls crypto provider");
+
+    let url = std::env::var("REDIS_URL").expect("REDIS_URL is not set");
+    let client = redis::Client::open(url).expect("REDIS_URL is not a valid Redis URL");
+    let redis = client
+        .get_connection_manager()
+        .await
+        .expect("could not connect to Redis");
+
+    let app = Router::new()
+        .route("/", get(count_visit))
+        .route("/products/{id}", get(get_product))
+        .route("/limited", get(limited))
+        .with_state(redis);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .unwrap();
+    println!("Listening on port {port}");
+    axum::serve(listener, app).await.unwrap();
+}
+```
+
+`/products/{id}` reads from Redis first. On a miss it loads the product, stores
+it for 60 seconds with `SET ... EX 60` and returns it. When the data changes,
+delete the key (`redis.del(&key)`) so the next request loads the new value.
+
+## Do I need a connection pool for redis-rs?
+
+No. `ConnectionManager` multiplexes all commands over one connection, and
+cloning it is cheap: every clone shares that connection. Axum clones the state
+for each request, so each handler gets its own handle without opening new
+connections. If the connection drops, the manager reconnects on the next
+command.
+
+You need more than one connection only for commands that block a connection,
+such as `BLPOP` or `SUBSCRIBE`. For those, enable the redis-rs `bb8` feature
+and use a `bb8` pool, or open a dedicated connection.
+
+## How do I rate limit an Axum route with Redis?
+
+The `is_allowed` function above is a fixed window limiter. It runs `INCR` and
+`EXPIRE ... NX` in one `MULTI`/`EXEC` transaction, so the counter and its
+expiry are set together in one round trip. `/limited` allows 10 requests per
+minute per client IP and returns `429 Too Many Requests` after that.
+
+For other algorithms (sliding window, token bucket) and the tradeoffs between
+them, see the [Ratelimit algorithms](/redis/sdks/ratelimit-ts/algorithms) page.
+The [Ratelimit SDKs](/redis/sdks/ratelimit-ts/overview) implement them for
+TypeScript and Python.
+
+## Run locally
+
+Start the server with your connection string:
+
+```shell
+REDIS_URL="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379" cargo run
+```
+
+Request the same product twice. The first request loads it from the
+"database", the second one comes from Redis:
+
+```shell
+curl http://localhost:8080/products/42
+# {"source":"database","data":{"id":"42","name":"Product 42","price":19.99}}
+
+curl http://localhost:8080/products/42
+# {"source":"cache","data":{"id":"42","name":"Product 42","price":19.99}}
+
+curl http://localhost:8080/
+# Hello, visitor number 1!
+```
+
+Call `/limited` 11 times within a minute and the last call returns `429`.
+
+## How do I deploy a Rust Redis app to Fly.io?
+
+Add a `Dockerfile` next to `Cargo.toml`. The first stage builds the binary,
+the second one runs it in a slim image:
+
+```dockerfile Dockerfile
+FROM rust:1-slim AS builder
+WORKDIR /app
+COPY . .
+RUN cargo build --release
+
+FROM debian:bookworm-slim
+COPY --from=builder /app/target/release/axum-upstash /usr/local/bin/axum-upstash
+ENV PORT=8080
+EXPOSE 8080
+CMD ["axum-upstash"]
+```
+
+Create the Fly.io app without deploying yet, then store the connection string
+as a secret, since it contains your token:
+
+```shell
+fly launch --no-deploy
+fly secrets set REDIS_URL="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379"
+```
+
+`fly launch` finds the `Dockerfile` and writes a `fly.toml` with
+`internal_port = 8080`. Deploy:
+
+```shell
+fly deploy
+```
+
+Open `https://<your-app-name>.fly.dev/products/42` to check it.
+
+<Info>
+  Fly.io also offers Upstash Redis databases created from the Fly CLI with
+  `fly redis create`. Those are reachable only from your Fly organization's
+  private network and give you a `redis://` URL (TLS is not used inside the
+  private network). The code above works with that URL as is. See the
+  [Fly.io quickstart](/redis/quickstarts/fly) for details.
+</Info>
+
+## Next steps
+
+- [Rust on Cloudflare Workers](/redis/quickstarts/rust-cloudflare-workers): call Upstash Redis over HTTP from WebAssembly.
+- [Rust on AWS Lambda](/redis/quickstarts/rust-aws-lambda): use redis-rs from a Lambda function built with cargo-lambda.
+- [Redis commands](/redis/commands/overview): every command page has a Rust example.
