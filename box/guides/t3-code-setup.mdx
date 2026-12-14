@@ -1,87 +1,126 @@
 ---
-title: "Host T3 Code in a Remote Sandbox and Connect from the Desktop App"
+title: "Host T3 Code in a Remote Sandbox and Connect from Any Device"
 sidebarTitle: "T3 Code Setup"
-description: "Run T3 Code in an Upstash Box and use it from the T3 Code desktop app on your machine over SSH."
+description: "Run T3 Code in an Upstash Box and use it from your browser, phone, or the T3 Code desktop app with T3 Connect or SSH."
 ---
 
-This guide runs [T3 Code](https://t3.codes) in an Upstash Box and connects the [T3 Code desktop app](https://github.com/pingdotgg/t3code/releases) on your machine to it over SSH. The agent works in the box; you drive it from the desktop app.
+This guide runs [T3 Code](https://t3.codes) in an Upstash Box. The agent works in the box, and you drive it from the T3 Code app on any device.
+
+There are two ways to connect:
+
+- **T3 Connect** (recommended): the box links to your T3 account and shows up in the web app at [app.t3.codes](https://app.t3.codes), on your phone, and in the desktop app.
+- **SSH**: the desktop app on your machine connects to the box over SSH. See [Connect over SSH instead](#connect-over-ssh-instead).
 
 ---
 
 ## 1. Create a Box
 
-Create a box with the default settings. See the [quickstart](/box/overall/quickstart) if you haven't created one before.
+Create a box with **Keep alive** turned on. A box pauses when it has been idle, and T3 Connect can't wake it up. See [Keep Alive](/box/overall/keep-alive).
+
+Open the box in the [Upstash Console](https://console.upstash.com/box) and go to its **Terminal** tab. Run the commands below there.
 
 ---
 
-## 2. Connect via SSH
+## 2. Sign In Your Agent
 
-Once the box is running, [set up an SSH key](/box/overall/shell#ssh-keys) and connect to the box from your terminal. You'll use the same key to connect from T3 Code later.
-
-The `box-id` is the name of your box (e.g. `right-flamingo-14486`).
-
-```bash
-ssh -i ~/.ssh/upstash_box <box-id>@us-east-1.box.upstash.com
-```
-
-You can also copy the command from the **SSH** tab under **Connect** on the box's page in the console.
-
----
-
-## 3. Sign In Your Agent
-
-The agent runs inside the box, so sign in here. Claude Code and Codex are already installed in the box.
+Claude Code and Codex are already installed in the box. Sign in to the one you'll use:
 
 ```bash
 claude auth login      # or: codex login
 ```
 
-It prints a link and a code. Open the link in your browser, approve, and you are signed in. The login is saved in the box, so you only do this once.
-
-See the T3 Code docs for [Claude](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-claude.md) and [Codex](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-codex.md) for provider settings.
+It prints a link. Open it in your browser, approve, and paste the code back if asked. The login is saved in the box.
 
 ---
 
-## 4. Add the Box to Your SSH Config
-
-T3 Code connects with a host name and has no field for a key, so give the box an alias. Run this on your machine, with your box ID in place of `<box-id>`:
+## 3. Install T3 Code
 
 ```bash
-cat >> ~/.ssh/config <<'EOF'
-
-Host t3-box
-  HostName us-east-1.box.upstash.com
-  User <box-id>
-  IdentityFile ~/.ssh/upstash_box
-  IdentitiesOnly yes
-EOF
+curl -fsSL https://t3.codes/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ---
 
-## 5. Connect from T3 Code
+## 4. Link the Box to Your T3 Account
 
-In the T3 Code desktop app, go to **Settings → Connections → Remote environments → Add environment**, choose **SSH**, and enter `t3-box` as the host.
+Use the email address of your T3 account:
 
-T3 Code downloads its server into the box, starts it, and forwards the port for you. The first connection takes a little longer because of the download.
+```bash
+t3 connect --for you@example.com
+```
+
+It prints a verification code. In the T3 Code app, open your account menu → **T3 Connect**, check that the code matches, and approve the machine.
+
+The command also prints `Background service not ready: [user-manager-unavailable]`. You can ignore it: the box has no systemd, so you start T3 yourself in the next step.
+
+---
+
+## 5. Start T3 Code
+
+```bash
+TUNNEL_TRANSPORT_PROTOCOL=http2 nohup t3 serve --no-lan > /tmp/t3.log 2>&1 &
+```
+
+After a few seconds, check the connection:
+
+```bash
+t3 connect status
+```
+
+It should end with `Tunnel connected · 4 connections · HTTP2`.
+
+`TUNNEL_TRANSPORT_PROTOCOL=http2` makes the tunnel use HTTP/2 from the start. Boxes block outbound UDP, so the default QUIC transport can't connect, and T3 would only fall back to HTTP/2 after a couple of minutes.
+
+To start T3 again whenever the box restarts, set the same command as the box's [init command](/box/overall/keep-alive#init-command) in the box settings:
+
+```bash
+TUNNEL_TRANSPORT_PROTOCOL=http2 nohup ~/.local/bin/t3 serve --no-lan > /tmp/t3.log 2>&1 &
+```
 
 ---
 
 ## 6. Start Coding
 
+Open [app.t3.codes](https://app.t3.codes), the mobile app, or the desktop app, signed in to the same T3 account. The box shows up as an environment.
+
 Add a project and start a thread. Keep your projects under `/workspace/home`, the box's persistent storage.
 
-The agent works in the box, not on your machine. When the box has been idle it pauses, and the next time you open the app, T3 Code connects and starts the server again.
+---
+
+## Connect over SSH Instead
+
+The T3 Code desktop app can also connect to the box over SSH. It installs and starts the T3 server in the box for you, so skip steps 3 to 5, and the box doesn't need keep alive: opening the app wakes it up.
+
+1. [Set up an SSH key](/box/overall/shell#ssh-keys) for your box.
+
+2. T3 Code connects with a host name and has no field for a key, so give the box an alias. Run this on your machine, with your box ID (e.g. `right-flamingo-14486`) in place of `<box-id>`:
+
+   ```bash
+   cat >> ~/.ssh/config <<'EOF'
+
+   Host t3-box
+     HostName us-east-1.box.upstash.com
+     User <box-id>
+     IdentityFile ~/.ssh/upstash_box
+     IdentitiesOnly yes
+   EOF
+   ```
+
+3. In the desktop app, go to **Settings → Connections → Remote environments → Add environment**, choose **SSH**, and enter `t3-box` as the host.
+
+The first connection takes a little longer while T3 Code downloads its server into the box.
 
 ---
 
 ## Good to Know
 
-- There is no public URL or init command to set up. Everything goes through the SSH connection.
-- T3 Code keeps its threads and settings in `~/.t3` in the box. To keep them on persistent storage, run this in the box before the first connection:
+- T3 Code keeps its threads and settings in `~/.t3` in the box. To keep them on persistent storage, run this in the box before installing T3 Code or connecting over SSH:
 
   ```bash
   mkdir -p /workspace/home/.t3 && ln -s /workspace/home/.t3 ~/.t3
   ```
 
-- If a thread says "Claude could not authenticate", the sign-in from step 3 is missing. Sign in and start a new thread.
+- If T3 Connect doesn't connect, check `tail -30 /tmp/t3.log`.
+- If a thread says "Claude could not authenticate", the sign-in from step 2 is missing. Sign in and start a new thread.
+- See the T3 Code docs for [Claude](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-claude.md) and [Codex](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-codex.md) provider settings.
