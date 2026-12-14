@@ -22,7 +22,7 @@ and [aws-lambda-go](https://github.com/aws/aws-lambda-go), runs on the
 
 ### Prerequisites
 
-- [Go](https://go.dev/dl/) 1.22 or newer
+- [Go](https://go.dev/dl/) 1.26 or newer
 - The [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html), with AWS credentials configured
 
 ### Database Setup
@@ -56,6 +56,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"os"
 
@@ -75,6 +76,12 @@ func init() {
 	// One invocation at a time per environment: a small pool is enough.
 	opt.PoolSize = 2
 	rdb = redis.NewClient(opt)
+
+	// go-redis connects lazily. Ping here so the TCP and TLS handshake happens
+	// during the cold start, not in the first invocation.
+	if err := rdb.Ping(context.Background()).Err(); err != nil {
+		log.Printf("redis ping failed: %v", err)
+	}
 }
 
 func handler(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
@@ -100,8 +107,8 @@ func main() {
 
 Yes. `init` runs once when Lambda starts an execution environment, and the
 environment then handles many invocations one after another. Creating the
-client there means only the cold start pays for the TCP and TLS handshake;
-warm invocations reuse the open connection.
+client there, and pinging Redis once, means only the cold start pays for the
+TCP and TLS handshake; warm invocations reuse the open connection.
 
 An execution environment handles one invocation at a time, so go-redis's
 default pool of 10 connections per CPU would sit mostly idle. `PoolSize = 2`
@@ -151,7 +158,7 @@ Build and deploy. `--guided` asks for a stack name and region the first time
 and saves your answers to `samconfig.toml`:
 
 ```shell
-sam build
+CGO_ENABLED=0 sam build
 sam deploy --guided --parameter-overrides RedisUrl="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379"
 ```
 
@@ -171,7 +178,8 @@ which Lambda encrypts at rest. To rotate it without redeploying, keep it in
 AWS Secrets Manager instead.
 
 <Accordion title="Build without SAM">
-  The SAM build is the same as building the binary yourself:
+  This builds the same static binary as `CGO_ENABLED=0 sam build`, and adds the
+  `lambda.norpc` tag:
 
   ```shell
   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags lambda.norpc -o bootstrap .

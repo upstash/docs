@@ -163,10 +163,16 @@ func main() {
 	limiter := redis_rate.NewLimiter(rdb)
 
 	r := gin.Default()
+	// Gin trusts X-Forwarded-For from every client by default, which would let
+	// anyone pick their own IP and skip the limit. Trust no proxy here; behind a
+	// load balancer, list its addresses instead.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		log.Fatal(err)
+	}
 
 	// Allow 10 requests per minute per client IP.
 	r.Use(func(c *gin.Context) {
-		res, err := limiter.Allow(c, "ip:"+c.ClientIP(), redis_rate.PerMinute(10))
+		res, err := limiter.Allow(c.Request.Context(), "ip:"+c.ClientIP(), redis_rate.PerMinute(10))
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -182,7 +188,7 @@ func main() {
 
 	r.GET("/products/:id", func(c *gin.Context) {
 		id := c.Param("id")
-		product, err := cached(c, rdb, "product:"+id, time.Minute, func(ctx context.Context) (Product, error) {
+		product, err := cached(c.Request.Context(), rdb, "product:"+id, time.Minute, func(ctx context.Context) (Product, error) {
 			return loadProduct(ctx, id)
 		})
 		if err != nil {
@@ -311,10 +317,13 @@ func main() {
 
 </CodeGroup>
 
-The limiter keys on the client IP. Behind a load balancer or a platform proxy,
-configure your framework's trusted proxy settings so the IP comes from the
-right forwarding header; otherwise every request may share the proxy's IP and
-one limit. To limit per user or API key instead, pass that as the key.
+The limiter keys on the client IP. Echo and Fiber ignore forwarding headers
+by default, and the Gin example turns off Gin's default of trusting them, so
+a client can't send a made-up `X-Forwarded-For` to get a fresh limit. Behind a
+load balancer or a platform proxy, every request then shares the proxy's IP
+and one limit: configure the framework's trusted proxies (Gin's
+`SetTrustedProxies`, Echo's `IPExtractor`, Fiber's `TrustProxy`) so the IP
+comes from the forwarding header that proxy sets. To limit per user or API key instead, pass that as the key.
 
 ## Run locally
 
