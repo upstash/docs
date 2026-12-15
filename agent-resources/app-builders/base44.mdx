@@ -29,46 +29,6 @@ description: "Add rate limiting and caching to a Base44 app with Upstash Redis, 
   </Step>
 </Steps>
 
-The generated backend function should look like this. Secrets resolve per request, so the clients are created inside the handler:
-
-```ts functions/products.ts
-import { secrets } from "base44:runtime";
-import { Ratelimit } from "npm:@upstash/ratelimit";
-import { Redis } from "npm:@upstash/redis";
-
-type Product = { id: number; name: string };
-// Replace with your own slow query or API call.
-async function loadProducts(): Promise<Product[]> {
-  return [{ id: 1, name: "Mug" }];
-}
-
-export default async function (req: Request): Promise<Response> {
-  // Secrets resolve per request, so read them inside the handler.
-  const redis = new Redis({
-    url: secrets.get("UPSTASH_REDIS_REST_URL")!,
-    token: secrets.get("UPSTASH_REDIS_REST_TOKEN")!,
-  });
-  const ratelimit = new Ratelimit({
-    redis,
-    limiter: Ratelimit.slidingWindow(10, "10 s"),
-    prefix: "ratelimit",
-  });
-
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
-  const { success } = await ratelimit.limit(ip);
-  if (!success) {
-    return new Response("Too many requests", { status: 429 });
-  }
-
-  let products = await redis.get<Product[]>("products");
-  if (!products) {
-    products = await loadProducts();
-    await redis.set("products", products, { ex: 60 });
-  }
-  return Response.json(products);
-}
-```
-
 After you add or change a secret, publish the app again so the live app picks it up.
 
 To make Base44 use Upstash in later chats too, add a line to the chat's **Custom Instructions** (**...** → **Custom Instructions**).

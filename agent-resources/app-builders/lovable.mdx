@@ -29,93 +29,34 @@ description: "Add rate limiting and caching to a Lovable app with Upstash Redis,
   </Step>
 </Steps>
 
-The generated code should look like one of these:
-
-<Tabs>
-  <Tab title="Server function (newer apps)">
-    ```ts src/lib/upstash.server.ts
-    import { Ratelimit } from "@upstash/ratelimit";
-    import { Redis } from "@upstash/redis";
-
-    export const redis = new Redis({
-      url: process.env.UPSTASH_REDIS_REST_URL!,
-      token: process.env.UPSTASH_REDIS_REST_TOKEN!,
-    });
-
-    // 10 requests per 10 seconds for each identifier
-    export const ratelimit = new Ratelimit({
-      redis,
-      limiter: Ratelimit.slidingWindow(10, "10 s"),
-      prefix: "ratelimit",
-    });
-
-    // Returns the cached value, or calls load() and caches its result for ttlSeconds
-    export async function cached<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
-      const hit = await redis.get<T>(key);
-      if (hit !== null) return hit;
-      const value = await load();
-      await redis.set(key, value, { ex: ttlSeconds });
-      return value;
-    }
-    ```
-
-    A server function then calls it:
-
-    ```ts
-    const { success } = await ratelimit.limit(userId);
-    if (!success) throw new Error("Too many requests, try again in a few seconds.");
-
-    const products = await cached("products", 60, loadProducts);
-    ```
-  </Tab>
-  <Tab title="Edge function (older apps)">
-    ```ts supabase/functions/products/index.ts
-    import { Ratelimit } from "npm:@upstash/ratelimit";
-    import { Redis } from "npm:@upstash/redis";
-
-    type Product = { id: number; name: string };
-    // Replace with your own slow query or API call.
-    async function loadProducts(): Promise<Product[]> {
-      return [{ id: 1, name: "Mug" }];
-    }
-
-    const redis = new Redis({
-      url: Deno.env.get("UPSTASH_REDIS_REST_URL")!,
-      token: Deno.env.get("UPSTASH_REDIS_REST_TOKEN")!,
-    });
-
-    const ratelimit = new Ratelimit({
-      redis,
-      limiter: Ratelimit.slidingWindow(10, "10 s"),
-      prefix: "ratelimit",
-    });
-
-    Deno.serve(async (req) => {
-      const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
-      const { success } = await ratelimit.limit(ip);
-      if (!success) {
-        return new Response("Too many requests", { status: 429 });
-      }
-
-      let products = await redis.get<Product[]>("products");
-      if (!products) {
-        products = await loadProducts();
-        await redis.set("products", products, { ex: 60 });
-      }
-      return Response.json(products);
-    });
-    ```
-  </Tab>
-</Tabs>
-
 To make Lovable use Upstash in later chats too, add a line to **Project settings** → **Instructions**, or to an `AGENTS.md` file at the root of the project.
 
 ## Connect the Upstash MCP server
 
 With the MCP server connected, Lovable's chat can create databases, look up keys and run Redis commands for you.
 
-1. Open **Connectors** → **Add custom** → **MCP server**.
-2. Name it `Upstash`, set the server URL to `https://mcp.upstash.com/mcp`, and keep authentication on **OAuth**.
-3. Click **Add & authorize**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if the chat should be able to create databases.
+<Steps>
+  <Step title="Add a custom MCP server">
+    In the sidebar, open **Connectors** → **Add custom** → **MCP server**. Name it `Upstash`, set the server URL to `https://mcp.upstash.com/mcp`, keep authentication on **OAuth** and click **Add & authorize**.
+
+    <Frame>
+      <img src="/img/app-builders/lovable-add-mcp.png" alt="Lovable Add MCP server form filled in for Upstash with OAuth" />
+    </Frame>
+  </Step>
+  <Step title="Approve on Upstash">
+    A window opens on Upstash. Sign in, pick the account or team Lovable should use under **Account scope**, leave **Read-only** off if the chat should be able to create databases, and click **Approve**.
+
+    <Frame>
+      <img src="/img/app-builders/consent.png" alt="Upstash consent screen with an account scope picker and a Read-only switch" width="300" />
+    </Frame>
+  </Step>
+  <Step title="Choose which tools run without asking">
+    Upstash now shows as **Connected**. By default Lovable runs read-only tools on its own and asks before each write or delete; change that under **Manage my agent's permissions**.
+
+    <Frame>
+      <img src="/img/app-builders/lovable-mcp-connected.png" alt="Upstash connected in Lovable, with read-only tools always allowed and write tools asking each time" />
+    </Frame>
+  </Step>
+</Steps>
 
 Lovable uses chat connectors while it builds; they don't run in your published app. The app reads Redis through `@upstash/redis` and the two secrets.
