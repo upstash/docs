@@ -1,0 +1,83 @@
+---
+title: "Upstash Redis in Figma Make"
+sidebarTitle: "Figma Make"
+description: "Add rate limiting and caching to a Figma Make app with Upstash Redis, and connect the Upstash MCP server as a Figma Make custom connector."
+---
+
+[Figma Make](https://www.figma.com/make/) turns prompts and designs into working apps. Its backend is Supabase: server code runs in Supabase edge functions (Deno), which read API keys from Supabase secrets.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Connect Supabase">
+    If the file has no backend yet, connect one under Make settings → **Integrations** → **Supabase**.
+  </Step>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not Supabase tables or the key-value store.
+
+    - Put the Redis code in a Supabase edge function using the npm:@upstash/redis and npm:@upstash/ratelimit packages, never in browser code.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets with Deno.env.get, and ask me to create both secrets.
+    - Rate limit [the feature to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the secrets">
+    Make shows a **Create a secret** box for each value; paste them there. To change them later, open Make settings → **Integrations** → **Supabase** → your project's menu → **Manage secrets**.
+  </Step>
+</Steps>
+
+The generated edge function should look like this:
+
+```ts supabase/functions/products/index.ts
+import { Ratelimit } from "npm:@upstash/ratelimit";
+import { Redis } from "npm:@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = new Redis({
+  url: Deno.env.get("UPSTASH_REDIS_REST_URL")!,
+  token: Deno.env.get("UPSTASH_REDIS_REST_TOKEN")!,
+});
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+Deno.serve(async (req) => {
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+});
+```
+
+To make Make use Upstash in later prompts too, add a line to `guidelines/Guidelines.md` in the file.
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Make can create databases, look up keys and run Redis commands for you while it builds. Custom connectors are available on Professional, Organization and Enterprise plans; on Organization and Enterprise, an admin has to allow custom connectors first.
+
+1. In the chat, open the menu → **Connectors** → **Manage** → **Created by you** → **Create**.
+2. Name it `Upstash`, set the URL to `https://mcp.upstash.com/mcp`, leave the advanced settings empty, and click **Create**.
+3. Click **Connect**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if Make should be able to create databases.
+4. Write tools start turned off in Make. Turn on the ones you want it to use.
+
+Connectors give Make context while it builds. The published app reads Redis through `@upstash/redis` and the two secrets.

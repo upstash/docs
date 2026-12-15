@@ -1,0 +1,72 @@
+---
+title: "Upstash Redis in Google AI Studio"
+sidebarTitle: "Google AI Studio"
+description: "Add rate limiting and caching to a Google AI Studio Build app with Upstash Redis."
+---
+
+[Google AI Studio](https://aistudio.google.com) Build mode makes full-stack apps with a Node.js server and publishes them to Cloud Run. The server reads API keys from the app's **Secrets** as environment variables.
+
+AI Studio doesn't let you add MCP servers, so add the credentials yourself.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Add the secrets">
+    Open **Settings** → **Secrets** and add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. If the server doesn't see a new secret, apply the change or re-add the secret.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in the server code only, never in the browser.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets with Redis.fromEnv().
+    - Rate limit [the route to protect, e.g. the Gemini call] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+</Steps>
+
+The generated server route should look like this:
+
+```ts server.ts
+import express from "express";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = Redis.fromEnv();
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+const app = express();
+app.set("trust proxy", true);
+
+app.get("/api/products", async (req, res) => {
+  const { success } = await ratelimit.limit(req.ip ?? "anonymous");
+  if (!success) {
+    res.status(429).send("Too many requests");
+    return;
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  res.json(products);
+});
+
+app.listen(Number(process.env.PORT ?? 3000));
+```

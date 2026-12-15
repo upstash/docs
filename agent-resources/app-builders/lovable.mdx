@@ -1,0 +1,121 @@
+---
+title: "Upstash Redis in Lovable"
+sidebarTitle: "Lovable"
+description: "Add rate limiting and caching to a Lovable app with Upstash Redis, and connect the Upstash MCP server to Lovable's chat."
+---
+
+[Lovable](https://lovable.dev) builds full-stack apps from a chat. Apps created since May 2026 run their server code as server functions inside the app; older apps use edge functions on Lovable's built-in backend. Both read API keys from the project's **Secrets**.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not Supabase tables.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in server-side code only (a server function or an edge function), never in the browser.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets, and ask me for them.
+    - Rate limit [the feature to protect, e.g. the AI chat] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the secrets">
+    Lovable asks for both values in a secure form in the chat. Paste them there, or add them yourself under **More** → **Secrets** → **Add secret**.
+
+    Don't name them with a `VITE_` prefix: Lovable rejects those as secrets, and `VITE_` values end up in the browser.
+  </Step>
+</Steps>
+
+The generated code should look like one of these:
+
+<Tabs>
+  <Tab title="Server function (newer apps)">
+    ```ts src/lib/upstash.server.ts
+    import { Ratelimit } from "@upstash/ratelimit";
+    import { Redis } from "@upstash/redis";
+
+    export const redis = new Redis({
+      url: process.env.UPSTASH_REDIS_REST_URL!,
+      token: process.env.UPSTASH_REDIS_REST_TOKEN!,
+    });
+
+    // 10 requests per 10 seconds for each identifier
+    export const ratelimit = new Ratelimit({
+      redis,
+      limiter: Ratelimit.slidingWindow(10, "10 s"),
+      prefix: "ratelimit",
+    });
+
+    // Returns the cached value, or calls load() and caches its result for ttlSeconds
+    export async function cached<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
+      const hit = await redis.get<T>(key);
+      if (hit !== null) return hit;
+      const value = await load();
+      await redis.set(key, value, { ex: ttlSeconds });
+      return value;
+    }
+    ```
+
+    A server function then calls it:
+
+    ```ts
+    const { success } = await ratelimit.limit(userId);
+    if (!success) throw new Error("Too many requests, try again in a few seconds.");
+
+    const products = await cached("products", 60, loadProducts);
+    ```
+  </Tab>
+  <Tab title="Edge function (older apps)">
+    ```ts supabase/functions/products/index.ts
+    import { Ratelimit } from "npm:@upstash/ratelimit";
+    import { Redis } from "npm:@upstash/redis";
+
+    type Product = { id: number; name: string };
+    // Replace with your own slow query or API call.
+    async function loadProducts(): Promise<Product[]> {
+      return [{ id: 1, name: "Mug" }];
+    }
+
+    const redis = new Redis({
+      url: Deno.env.get("UPSTASH_REDIS_REST_URL")!,
+      token: Deno.env.get("UPSTASH_REDIS_REST_TOKEN")!,
+    });
+
+    const ratelimit = new Ratelimit({
+      redis,
+      limiter: Ratelimit.slidingWindow(10, "10 s"),
+      prefix: "ratelimit",
+    });
+
+    Deno.serve(async (req) => {
+      const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+      const { success } = await ratelimit.limit(ip);
+      if (!success) {
+        return new Response("Too many requests", { status: 429 });
+      }
+
+      let products = await redis.get<Product[]>("products");
+      if (!products) {
+        products = await loadProducts();
+        await redis.set("products", products, { ex: 60 });
+      }
+      return Response.json(products);
+    });
+    ```
+  </Tab>
+</Tabs>
+
+To make Lovable use Upstash in later chats too, add a line to **Project settings** → **Instructions**, or to an `AGENTS.md` file at the root of the project.
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Lovable's chat can create databases, look up keys and run Redis commands for you.
+
+1. Open **Connectors** → **Add custom** → **MCP server**.
+2. Name it `Upstash`, set the server URL to `https://mcp.upstash.com/mcp`, and keep authentication on **OAuth**.
+3. Click **Add & authorize**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if the chat should be able to create databases.
+
+Lovable uses chat connectors while it builds; they don't run in your published app. The app reads Redis through `@upstash/redis` and the two secrets.

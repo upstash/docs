@@ -1,0 +1,76 @@
+---
+title: "Upstash Redis in Leap"
+sidebarTitle: "Leap"
+description: "Add rate limiting and caching to a Leap app with Upstash Redis."
+---
+
+[Leap](https://leap.new) builds backends with [Encore.ts](https://encore.dev). Encore declares secrets in code, and you set their values in Leap's **Infrastructure** tab.
+
+Leap doesn't let you add MCP servers, so add the credentials yourself.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in the backend service.
+    - Declare two Encore secrets, UpstashRedisRestUrl and UpstashRedisRestToken, and build the Redis client from them.
+    - Rate limit [the endpoint to protect] to 10 requests per 10 seconds per user with a sliding window, and return a resource-exhausted error when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Set the secrets">
+    Leap asks for the values. Open the **Infrastructure** tab, click **Update secret** on `UpstashRedisRestUrl` and `UpstashRedisRestToken`, and paste the REST URL and token. Deploys fail while a declared secret has no value.
+  </Step>
+</Steps>
+
+The generated service should look like this:
+
+```ts backend/products/products.ts
+import { api, APIError } from "encore.dev/api";
+import { secret } from "encore.dev/config";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+const upstashRedisRestUrl = secret("UpstashRedisRestUrl");
+const upstashRedisRestToken = secret("UpstashRedisRestToken");
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = new Redis({
+  url: upstashRedisRestUrl(),
+  token: upstashRedisRestToken(),
+});
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+export const listProducts = api(
+  { expose: true, method: "GET", path: "/products" },
+  async ({ userId }: { userId: string }): Promise<{ products: Product[] }> => {
+    const { success } = await ratelimit.limit(userId);
+    if (!success) {
+      throw APIError.resourceExhausted("Too many requests");
+    }
+
+    let products = await redis.get<Product[]>("products");
+    if (!products) {
+      products = await loadProducts();
+      await redis.set("products", products, { ex: 60 });
+    }
+    return { products };
+  },
+);
+```

@@ -1,0 +1,83 @@
+---
+title: "Upstash Redis in Bolt.new"
+sidebarTitle: "Bolt.new"
+description: "Add rate limiting and caching to a Bolt.new app with Upstash Redis, and connect the Upstash MCP server as a Bolt connector."
+---
+
+[Bolt.new](https://bolt.new) builds full-stack apps in the browser. Server code runs as server functions (Supabase edge functions on Bolt Database), and they read API keys from the database's **Secrets**.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not database tables.
+
+    - Put the Redis code in a server function using the npm:@upstash/redis and npm:@upstash/ratelimit packages, never in browser code.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets with Deno.env.get, and tell me to add them on the Secrets page.
+    - Rate limit [the feature to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+
+    Server functions need a database. If the project has none, Bolt adds Bolt Database first.
+  </Step>
+  <Step title="Add the secrets">
+    In the top menu, click the **database icon** → **Secrets**. Add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` with the values from step 1 and click **Save**. Names are case-sensitive.
+
+    Don't put them in `.env`: browser code can read `.env` values.
+  </Step>
+</Steps>
+
+The generated server function should look like this:
+
+```ts supabase/functions/products/index.ts
+import { Ratelimit } from "npm:@upstash/ratelimit";
+import { Redis } from "npm:@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = new Redis({
+  url: Deno.env.get("UPSTASH_REDIS_REST_URL")!,
+  token: Deno.env.get("UPSTASH_REDIS_REST_TOKEN")!,
+});
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+Deno.serve(async (req) => {
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+});
+```
+
+To make Bolt use Upstash in later chats too, add a line to the project's **Knowledge** (project name → **All project settings** → **Knowledge**).
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Bolt can create databases, look up keys and run Redis commands for you while it builds.
+
+1. In the chatbox, click **+** → **Connectors** → **Manage connectors** → **Custom MCP server**.
+2. Name it `Upstash`, set the URL to `https://mcp.upstash.com/mcp`, transport **HTTP**, and authentication **MCP OAuth**.
+3. Click **Connect**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if Bolt should be able to create databases.
+
+Connectors give Bolt context while it builds. The deployed app reads Redis through `@upstash/redis` and the two secrets.

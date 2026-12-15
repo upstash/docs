@@ -1,0 +1,66 @@
+---
+title: "Upstash Redis in Same"
+sidebarTitle: "Same"
+description: "Add rate limiting and caching to a Same app with Upstash Redis."
+---
+
+[Same](https://same.new) builds Next.js apps and deploys them to Netlify. Server code runs in Next.js API routes, which read environment variables.
+
+Same doesn't let you add MCP servers, so add the credentials yourself.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? Run the [`start-redis` command](/agent-resources/app-builders/overview#get-a-database) in Same's terminal.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in API routes only, never in client components.
+    - Create the client with Redis.fromEnv(), which reads UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN. Add both names to .env.local with empty values and let me fill them in.
+    - Rate limit [the route to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the values">
+    Fill in both values in `.env.local` for the preview. After you deploy and claim the site on Netlify, add the same two variables to the site's environment variables in Netlify.
+  </Step>
+</Steps>
+
+The generated route should look like this:
+
+```ts app/api/products/route.ts
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = Redis.fromEnv();
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+export async function GET(request: Request) {
+  const ip = request.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+}
+```

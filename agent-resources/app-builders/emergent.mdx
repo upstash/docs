@@ -1,0 +1,93 @@
+---
+title: "Upstash Redis in Emergent"
+sidebarTitle: "Emergent"
+description: "Add rate limiting and caching to an Emergent app with Upstash Redis, and connect the Upstash MCP server to Emergent's agent."
+---
+
+[Emergent](https://emergent.sh) builds apps with a FastAPI (Python) backend and a React frontend. The backend reads API keys from `.env` while you preview, and from the deployment's secrets once it's published.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not MongoDB.
+
+    - Use the upstash-redis and upstash-ratelimit Python packages in the FastAPI backend.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN environment variables. Add both names to backend/.env with empty values and let me fill them in.
+    - Rate limit [the endpoint to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the values">
+    Fill in both values in `backend/.env` yourself rather than pasting them into the chat.
+
+    `.env` values are copied to production only on the first publish. After that, change them under **Preview** → **Manage** → **Secrets**, then **Save and republish**.
+  </Step>
+</Steps>
+
+The generated endpoint should look like this:
+
+```python backend/server.py
+import json
+
+from fastapi import FastAPI, HTTPException, Request
+from upstash_ratelimit.asyncio import Ratelimit, SlidingWindow
+from upstash_redis.asyncio import Redis
+
+redis = Redis.from_env()
+
+ratelimit = Ratelimit(
+    redis=redis,
+    limiter=SlidingWindow(max_requests=10, window=10),
+    prefix="ratelimit",
+)
+
+app = FastAPI()
+
+
+# Replace with your own slow query or API call.
+async def load_products():
+    return [{"id": 1, "name": "Mug"}]
+
+
+@app.get("/api/products")
+async def products(request: Request):
+    ip = request.headers.get("x-forwarded-for", request.client.host).split(",")[0]
+    result = await ratelimit.limit(ip)
+    if not result.allowed:
+        raise HTTPException(status_code=429, detail="Too many requests")
+
+    cached = await redis.get("products")
+    if cached:
+        return json.loads(cached)
+
+    data = await load_products()
+    await redis.set("products", json.dumps(data), ex=60)
+    return data
+```
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Emergent's agent can create databases, look up keys and run Redis commands for you.
+
+1. On the home page, open **Advanced Controls** → **Select MCP Tools** → **New MCP Server**.
+2. Name it `upstash` and paste this configuration:
+
+   ```json
+   {
+     "mcpServers": {
+       "upstash": {
+         "type": "http",
+         "url": "https://mcp.upstash.com/mcp"
+       }
+     }
+   }
+   ```
+
+3. Save it, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if the agent should be able to create databases.
+
+The app itself reads Redis through `upstash-redis` and the two variables, not through MCP.

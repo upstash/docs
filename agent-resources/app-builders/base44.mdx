@@ -1,0 +1,85 @@
+---
+title: "Upstash Redis in Base44"
+sidebarTitle: "Base44"
+description: "Add rate limiting and caching to a Base44 app with Upstash Redis, and connect the Upstash MCP server as a Base44 connector."
+---
+
+[Base44](https://base44.com) builds full-stack apps from a chat. Server code runs in backend functions (Deno), which read API keys from the app's **Secrets**. Backend functions need the Builder plan or higher.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Add the secrets">
+    In the app editor, open **Dashboard** → **Secrets** → **Add Secret** and add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+
+    Don't paste the values into the chat: Base44 hides keys it recognizes, but Upstash tokens stay readable in the message.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not entities.
+
+    - Put the Redis code in a backend function using the npm:@upstash/redis and npm:@upstash/ratelimit packages.
+    - Read the credentials inside the handler with secrets.get("UPSTASH_REDIS_REST_URL") and secrets.get("UPSTASH_REDIS_REST_TOKEN") from base44:runtime.
+    - Rate limit [the feature to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+</Steps>
+
+The generated backend function should look like this. Secrets resolve per request, so the clients are created inside the handler:
+
+```ts functions/products.ts
+import { secrets } from "base44:runtime";
+import { Ratelimit } from "npm:@upstash/ratelimit";
+import { Redis } from "npm:@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+export default async function (req: Request): Promise<Response> {
+  // Secrets resolve per request, so read them inside the handler.
+  const redis = new Redis({
+    url: secrets.get("UPSTASH_REDIS_REST_URL")!,
+    token: secrets.get("UPSTASH_REDIS_REST_TOKEN")!,
+  });
+  const ratelimit = new Ratelimit({
+    redis,
+    limiter: Ratelimit.slidingWindow(10, "10 s"),
+    prefix: "ratelimit",
+  });
+
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+}
+```
+
+After you add or change a secret, publish the app again so the live app picks it up.
+
+To make Base44 use Upstash in later chats too, add a line to the chat's **Custom Instructions** (**...** → **Custom Instructions**).
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Base44 can create databases, look up keys and run Redis commands for you while it builds. Custom MCP servers need the Builder plan or higher, and a workspace owner or admin to add them.
+
+1. In the workspace sidebar, open **Connectors** → **Add custom MCP**.
+2. Name it `Upstash`, set the URL to `https://mcp.upstash.com/mcp`, and set authentication to **OAuth**.
+3. Click **Sign in and add**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if Base44 should be able to create databases.
+4. New connectors start read-only in Base44 too: under **Connectors** → **Upstash** → **Tools**, allow the tools you want it to use.
+
+Base44 uses MCP servers while it builds. Backend functions and the published app can't call them; they read Redis through `@upstash/redis` and the two secrets.

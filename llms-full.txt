@@ -50,6 +50,934 @@ cd llms && npm install && npm run build
 
 CI regenerates them on pull requests if they are stale. See [`llms/README.md`](https://github.com/upstash/docs/blob/main/llms/README.md).
 
+# Upstash Redis in Base44
+Source: https://upstash.com/docs/agent-resources/app-builders/base44
+
+[Base44](https://base44.com) builds full-stack apps from a chat. Server code runs in backend functions (Deno), which read API keys from the app's **Secrets**. Backend functions need the Builder plan or higher.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Add the secrets">
+    In the app editor, open **Dashboard** → **Secrets** → **Add Secret** and add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+
+    Don't paste the values into the chat: Base44 hides keys it recognizes, but Upstash tokens stay readable in the message.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not entities.
+
+    - Put the Redis code in a backend function using the npm:@upstash/redis and npm:@upstash/ratelimit packages.
+    - Read the credentials inside the handler with secrets.get("UPSTASH_REDIS_REST_URL") and secrets.get("UPSTASH_REDIS_REST_TOKEN") from base44:runtime.
+    - Rate limit [the feature to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+</Steps>
+
+The generated backend function should look like this. Secrets resolve per request, so the clients are created inside the handler:
+
+```ts functions/products.ts
+import { secrets } from "base44:runtime";
+import { Ratelimit } from "npm:@upstash/ratelimit";
+import { Redis } from "npm:@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+export default async function (req: Request): Promise<Response> {
+  // Secrets resolve per request, so read them inside the handler.
+  const redis = new Redis({
+    url: secrets.get("UPSTASH_REDIS_REST_URL")!,
+    token: secrets.get("UPSTASH_REDIS_REST_TOKEN")!,
+  });
+  const ratelimit = new Ratelimit({
+    redis,
+    limiter: Ratelimit.slidingWindow(10, "10 s"),
+    prefix: "ratelimit",
+  });
+
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+}
+```
+
+After you add or change a secret, publish the app again so the live app picks it up.
+
+To make Base44 use Upstash in later chats too, add a line to the chat's **Custom Instructions** (**...** → **Custom Instructions**).
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Base44 can create databases, look up keys and run Redis commands for you while it builds. Custom MCP servers need the Builder plan or higher, and a workspace owner or admin to add them.
+
+1. In the workspace sidebar, open **Connectors** → **Add custom MCP**.
+2. Name it `Upstash`, set the URL to `https://mcp.upstash.com/mcp`, and set authentication to **OAuth**.
+3. Click **Sign in and add**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if Base44 should be able to create databases.
+4. New connectors start read-only in Base44 too: under **Connectors** → **Upstash** → **Tools**, allow the tools you want it to use.
+
+Base44 uses MCP servers while it builds. Backend functions and the published app can't call them; they read Redis through `@upstash/redis` and the two secrets.
+
+# Upstash Redis in Bolt.new
+Source: https://upstash.com/docs/agent-resources/app-builders/bolt
+
+[Bolt.new](https://bolt.new) builds full-stack apps in the browser. Server code runs as server functions (Supabase edge functions on Bolt Database), and they read API keys from the database's **Secrets**.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not database tables.
+
+    - Put the Redis code in a server function using the npm:@upstash/redis and npm:@upstash/ratelimit packages, never in browser code.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets with Deno.env.get, and tell me to add them on the Secrets page.
+    - Rate limit [the feature to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+
+    Server functions need a database. If the project has none, Bolt adds Bolt Database first.
+  </Step>
+  <Step title="Add the secrets">
+    In the top menu, click the **database icon** → **Secrets**. Add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` with the values from step 1 and click **Save**. Names are case-sensitive.
+
+    Don't put them in `.env`: browser code can read `.env` values.
+  </Step>
+</Steps>
+
+The generated server function should look like this:
+
+```ts supabase/functions/products/index.ts
+import { Ratelimit } from "npm:@upstash/ratelimit";
+import { Redis } from "npm:@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = new Redis({
+  url: Deno.env.get("UPSTASH_REDIS_REST_URL")!,
+  token: Deno.env.get("UPSTASH_REDIS_REST_TOKEN")!,
+});
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+Deno.serve(async (req) => {
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+});
+```
+
+To make Bolt use Upstash in later chats too, add a line to the project's **Knowledge** (project name → **All project settings** → **Knowledge**).
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Bolt can create databases, look up keys and run Redis commands for you while it builds.
+
+1. In the chatbox, click **+** → **Connectors** → **Manage connectors** → **Custom MCP server**.
+2. Name it `Upstash`, set the URL to `https://mcp.upstash.com/mcp`, transport **HTTP**, and authentication **MCP OAuth**.
+3. Click **Connect**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if Bolt should be able to create databases.
+
+Connectors give Bolt context while it builds. The deployed app reads Redis through `@upstash/redis` and the two secrets.
+
+# Upstash Redis in Emergent
+Source: https://upstash.com/docs/agent-resources/app-builders/emergent
+
+[Emergent](https://emergent.sh) builds apps with a FastAPI (Python) backend and a React frontend. The backend reads API keys from `.env` while you preview, and from the deployment's secrets once it's published.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not MongoDB.
+
+    - Use the upstash-redis and upstash-ratelimit Python packages in the FastAPI backend.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN environment variables. Add both names to backend/.env with empty values and let me fill them in.
+    - Rate limit [the endpoint to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the values">
+    Fill in both values in `backend/.env` yourself rather than pasting them into the chat.
+
+    `.env` values are copied to production only on the first publish. After that, change them under **Preview** → **Manage** → **Secrets**, then **Save and republish**.
+  </Step>
+</Steps>
+
+The generated endpoint should look like this:
+
+```python backend/server.py
+import json
+
+from fastapi import FastAPI, HTTPException, Request
+from upstash_ratelimit.asyncio import Ratelimit, SlidingWindow
+from upstash_redis.asyncio import Redis
+
+redis = Redis.from_env()
+
+ratelimit = Ratelimit(
+    redis=redis,
+    limiter=SlidingWindow(max_requests=10, window=10),
+    prefix="ratelimit",
+)
+
+app = FastAPI()
+
+# Replace with your own slow query or API call.
+async def load_products():
+    return [{"id": 1, "name": "Mug"}]
+
+@app.get("/api/products")
+async def products(request: Request):
+    ip = request.headers.get("x-forwarded-for", request.client.host).split(",")[0]
+    result = await ratelimit.limit(ip)
+    if not result.allowed:
+        raise HTTPException(status_code=429, detail="Too many requests")
+
+    cached = await redis.get("products")
+    if cached:
+        return json.loads(cached)
+
+    data = await load_products()
+    await redis.set("products", json.dumps(data), ex=60)
+    return data
+```
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Emergent's agent can create databases, look up keys and run Redis commands for you.
+
+1. On the home page, open **Advanced Controls** → **Select MCP Tools** → **New MCP Server**.
+2. Name it `upstash` and paste this configuration:
+
+   ```json
+   {
+     "mcpServers": {
+       "upstash": {
+         "type": "http",
+         "url": "https://mcp.upstash.com/mcp"
+       }
+     }
+   }
+   ```
+
+3. Save it, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if the agent should be able to create databases.
+
+The app itself reads Redis through `upstash-redis` and the two variables, not through MCP.
+
+# Upstash Redis in Figma Make
+Source: https://upstash.com/docs/agent-resources/app-builders/figma-make
+
+[Figma Make](https://www.figma.com/make/) turns prompts and designs into working apps. Its backend is Supabase: server code runs in Supabase edge functions (Deno), which read API keys from Supabase secrets.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Connect Supabase">
+    If the file has no backend yet, connect one under Make settings → **Integrations** → **Supabase**.
+  </Step>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not Supabase tables or the key-value store.
+
+    - Put the Redis code in a Supabase edge function using the npm:@upstash/redis and npm:@upstash/ratelimit packages, never in browser code.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets with Deno.env.get, and ask me to create both secrets.
+    - Rate limit [the feature to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the secrets">
+    Make shows a **Create a secret** box for each value; paste them there. To change them later, open Make settings → **Integrations** → **Supabase** → your project's menu → **Manage secrets**.
+  </Step>
+</Steps>
+
+The generated edge function should look like this:
+
+```ts supabase/functions/products/index.ts
+import { Ratelimit } from "npm:@upstash/ratelimit";
+import { Redis } from "npm:@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = new Redis({
+  url: Deno.env.get("UPSTASH_REDIS_REST_URL")!,
+  token: Deno.env.get("UPSTASH_REDIS_REST_TOKEN")!,
+});
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+Deno.serve(async (req) => {
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+});
+```
+
+To make Make use Upstash in later prompts too, add a line to `guidelines/Guidelines.md` in the file.
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Make can create databases, look up keys and run Redis commands for you while it builds. Custom connectors are available on Professional, Organization and Enterprise plans; on Organization and Enterprise, an admin has to allow custom connectors first.
+
+1. In the chat, open the menu → **Connectors** → **Manage** → **Created by you** → **Create**.
+2. Name it `Upstash`, set the URL to `https://mcp.upstash.com/mcp`, leave the advanced settings empty, and click **Create**.
+3. Click **Connect**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if Make should be able to create databases.
+4. Write tools start turned off in Make. Turn on the ones you want it to use.
+
+Connectors give Make context while it builds. The published app reads Redis through `@upstash/redis` and the two secrets.
+
+# Upstash Redis in Google AI Studio
+Source: https://upstash.com/docs/agent-resources/app-builders/google-ai-studio
+
+[Google AI Studio](https://aistudio.google.com) Build mode makes full-stack apps with a Node.js server and publishes them to Cloud Run. The server reads API keys from the app's **Secrets** as environment variables.
+
+AI Studio doesn't let you add MCP servers, so add the credentials yourself.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Add the secrets">
+    Open **Settings** → **Secrets** and add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. If the server doesn't see a new secret, apply the change or re-add the secret.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in the server code only, never in the browser.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets with Redis.fromEnv().
+    - Rate limit [the route to protect, e.g. the Gemini call] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+</Steps>
+
+The generated server route should look like this:
+
+```ts server.ts
+import express from "express";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = Redis.fromEnv();
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+const app = express();
+app.set("trust proxy", true);
+
+app.get("/api/products", async (req, res) => {
+  const { success } = await ratelimit.limit(req.ip ?? "anonymous");
+  if (!success) {
+    res.status(429).send("Too many requests");
+    return;
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  res.json(products);
+});
+
+app.listen(Number(process.env.PORT ?? 3000));
+```
+
+# Upstash Redis in Leap
+Source: https://upstash.com/docs/agent-resources/app-builders/leap
+
+[Leap](https://leap.new) builds backends with [Encore.ts](https://encore.dev). Encore declares secrets in code, and you set their values in Leap's **Infrastructure** tab.
+
+Leap doesn't let you add MCP servers, so add the credentials yourself.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in the backend service.
+    - Declare two Encore secrets, UpstashRedisRestUrl and UpstashRedisRestToken, and build the Redis client from them.
+    - Rate limit [the endpoint to protect] to 10 requests per 10 seconds per user with a sliding window, and return a resource-exhausted error when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Set the secrets">
+    Leap asks for the values. Open the **Infrastructure** tab, click **Update secret** on `UpstashRedisRestUrl` and `UpstashRedisRestToken`, and paste the REST URL and token. Deploys fail while a declared secret has no value.
+  </Step>
+</Steps>
+
+The generated service should look like this:
+
+```ts backend/products/products.ts
+import { api, APIError } from "encore.dev/api";
+import { secret } from "encore.dev/config";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+const upstashRedisRestUrl = secret("UpstashRedisRestUrl");
+const upstashRedisRestToken = secret("UpstashRedisRestToken");
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = new Redis({
+  url: upstashRedisRestUrl(),
+  token: upstashRedisRestToken(),
+});
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+export const listProducts = api(
+  { expose: true, method: "GET", path: "/products" },
+  async ({ userId }: { userId: string }): Promise<{ products: Product[] }> => {
+    const { success } = await ratelimit.limit(userId);
+    if (!success) {
+      throw APIError.resourceExhausted("Too many requests");
+    }
+
+    let products = await redis.get<Product[]>("products");
+    if (!products) {
+      products = await loadProducts();
+      await redis.set("products", products, { ex: 60 });
+    }
+    return { products };
+  },
+);
+```
+
+# Upstash Redis in Lovable
+Source: https://upstash.com/docs/agent-resources/app-builders/lovable
+
+[Lovable](https://lovable.dev) builds full-stack apps from a chat. Apps created since May 2026 run their server code as server functions inside the app; older apps use edge functions on Lovable's built-in backend. Both read API keys from the project's **Secrets**.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database).
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not Supabase tables.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in server-side code only (a server function or an edge function), never in the browser.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets, and ask me for them.
+    - Rate limit [the feature to protect, e.g. the AI chat] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the secrets">
+    Lovable asks for both values in a secure form in the chat. Paste them there, or add them yourself under **More** → **Secrets** → **Add secret**.
+
+    Don't name them with a `VITE_` prefix: Lovable rejects those as secrets, and `VITE_` values end up in the browser.
+  </Step>
+</Steps>
+
+The generated code should look like one of these:
+
+<Tabs>
+  <Tab title="Server function (newer apps)">
+    ```ts src/lib/upstash.server.ts
+    import { Ratelimit } from "@upstash/ratelimit";
+    import { Redis } from "@upstash/redis";
+
+    export const redis = new Redis({
+      url: process.env.UPSTASH_REDIS_REST_URL!,
+      token: process.env.UPSTASH_REDIS_REST_TOKEN!,
+    });
+
+    // 10 requests per 10 seconds for each identifier
+    export const ratelimit = new Ratelimit({
+      redis,
+      limiter: Ratelimit.slidingWindow(10, "10 s"),
+      prefix: "ratelimit",
+    });
+
+    // Returns the cached value, or calls load() and caches its result for ttlSeconds
+    export async function cached<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
+      const hit = await redis.get<T>(key);
+      if (hit !== null) return hit;
+      const value = await load();
+      await redis.set(key, value, { ex: ttlSeconds });
+      return value;
+    }
+    ```
+
+    A server function then calls it:
+
+    ```ts
+    const { success } = await ratelimit.limit(userId);
+    if (!success) throw new Error("Too many requests, try again in a few seconds.");
+
+    const products = await cached("products", 60, loadProducts);
+    ```
+  </Tab>
+  <Tab title="Edge function (older apps)">
+    ```ts supabase/functions/products/index.ts
+    import { Ratelimit } from "npm:@upstash/ratelimit";
+    import { Redis } from "npm:@upstash/redis";
+
+    type Product = { id: number; name: string };
+    // Replace with your own slow query or API call.
+    async function loadProducts(): Promise<Product[]> {
+      return [{ id: 1, name: "Mug" }];
+    }
+
+    const redis = new Redis({
+      url: Deno.env.get("UPSTASH_REDIS_REST_URL")!,
+      token: Deno.env.get("UPSTASH_REDIS_REST_TOKEN")!,
+    });
+
+    const ratelimit = new Ratelimit({
+      redis,
+      limiter: Ratelimit.slidingWindow(10, "10 s"),
+      prefix: "ratelimit",
+    });
+
+    Deno.serve(async (req) => {
+      const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+      const { success } = await ratelimit.limit(ip);
+      if (!success) {
+        return new Response("Too many requests", { status: 429 });
+      }
+
+      let products = await redis.get<Product[]>("products");
+      if (!products) {
+        products = await loadProducts();
+        await redis.set("products", products, { ex: 60 });
+      }
+      return Response.json(products);
+    });
+    ```
+  </Tab>
+</Tabs>
+
+To make Lovable use Upstash in later chats too, add a line to **Project settings** → **Instructions**, or to an `AGENTS.md` file at the root of the project.
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Lovable's chat can create databases, look up keys and run Redis commands for you.
+
+1. Open **Connectors** → **Add custom** → **MCP server**.
+2. Name it `Upstash`, set the server URL to `https://mcp.upstash.com/mcp`, and keep authentication on **OAuth**.
+3. Click **Add & authorize**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if the chat should be able to create databases.
+
+Lovable uses chat connectors while it builds; they don't run in your published app. The app reads Redis through `@upstash/redis` and the two secrets.
+
+# Upstash in AI App Builders
+Source: https://upstash.com/docs/agent-resources/app-builders/overview
+
+AI app builders write, run and host the whole app from a chat. Upstash Redis covers the parts a database table handles badly: rate limiting, caching, sessions, counters and short-lived state.
+
+Builders usually put these in their own database (often Supabase or Postgres) unless the prompt says otherwise, so every guide here gives you a prompt that asks for Upstash Redis by name.
+
+There are two ways to connect a builder to Upstash, and you can use both:
+
+* **Connect the Upstash MCP server** to the builder's agent. With `https://mcp.upstash.com/mcp` connected, the agent can create a Redis database, read its credentials and run Redis commands while it builds. The MCP server is for the builder's agent only: the app it ships talks to Redis through `@upstash/redis` and two secrets, like any other app.
+* **Add the credentials yourself.** Create a database, save its REST URL and token as secrets in the builder, and paste the prompt from the guide.
+
+## Pick your builder
+
+| Builder | Upstash MCP | Where the server code runs | Where the secrets go |
+| --- | --- | --- | --- |
+| [v0](/docs/agent-resources/app-builders/v0) | Custom MCP server, OAuth | Next.js on Vercel | Vercel Marketplace integration |
+| [Lovable](/docs/agent-resources/app-builders/lovable) | Custom MCP server, OAuth | Server functions or edge functions | **More → Secrets** |
+| [Bolt.new](/docs/agent-resources/app-builders/bolt) | Custom MCP server, OAuth | Server functions | **Database → Secrets** |
+| [Replit](/docs/agent-resources/app-builders/replit) | Custom MCP server, OAuth | The app's own server | **Secrets** tool |
+| [Base44](/docs/agent-resources/app-builders/base44) | Custom MCP server, OAuth | Backend functions | **Dashboard → Secrets** |
+| [Figma Make](/docs/agent-resources/app-builders/figma-make) | Custom connector, OAuth | Supabase edge functions | Supabase secrets |
+| [Emergent](/docs/agent-resources/app-builders/emergent) | MCP config, OAuth | FastAPI backend | `.env`, then **Manage → Secrets** |
+| [Google AI Studio](/docs/agent-resources/app-builders/google-ai-studio) | Not supported | Node.js server on Cloud Run | **Settings → Secrets** |
+| [Leap](/docs/agent-resources/app-builders/leap) | Not supported | Encore.ts services | **Infrastructure** tab |
+| [Same](/docs/agent-resources/app-builders/same) | Not supported | Next.js API routes | `.env`, then Netlify |
+
+Builders change their menus often. If a step below has moved, search the builder's docs for "MCP" or "secrets".
+
+<Note>
+  Firebase Studio is being shut down: Google stopped new workspaces in June 2026 and points users to Google AI Studio, which has [its own guide](/docs/agent-resources/app-builders/google-ai-studio).
+</Note>
+
+## Get a database
+
+Every guide needs a Redis database's REST URL and token. Get them one of three ways:
+
+* **Upstash Console:** create a database at [console.upstash.com](https://console.upstash.com), open it, and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of the **Connect** section.
+* **The builder's agent, over MCP:** once the Upstash MCP server is connected, ask the agent to "create an Upstash Redis database for this app and give me its REST URL and token".
+* **No account yet:** run this in any terminal:
+
+  ```bash
+  curl -X POST https://upstash.com/start-redis
+  ```
+
+  The response lists an **Endpoint**, which is your `UPSTASH_REDIS_REST_URL`, and a **Token**, which is your `UPSTASH_REDIS_REST_TOKEN`. It also has a console link.
+
+<Warning>
+  A database made with `start-redis` is deleted after 3 days. Open the console link from the response and click **Claim** to keep it, before your app goes live.
+</Warning>
+
+## The prompt
+
+Each guide has a prompt written for that builder. They all ask for the same things, so the builder doesn't fall back to its own database:
+
+* Upstash Redis for rate limiting and caching, not database tables.
+* The `@upstash/redis` and `@upstash/ratelimit` packages (`upstash-redis` and `upstash-ratelimit` in Python).
+* Credentials read from secrets, in server-side code only.
+* A concrete limit, a key to limit by, and a cache TTL.
+
+To make the builder use Upstash in later chats too, add a line to its project instructions, for example: "Use Upstash Redis (`@upstash/redis`, `@upstash/ratelimit`) for rate limiting, caching and sessions, not database tables." Each guide says where that setting is.
+
+## Coding agents
+
+Using Claude Code, Cursor, Codex or another coding agent instead of an app builder? See [Agent Setup](/docs/agent-resources/overview), which installs the Upstash MCP server and skills with one command.
+
+# Upstash Redis in Replit
+Source: https://upstash.com/docs/agent-resources/app-builders/replit
+
+[Replit](https://replit.com) Agent builds and hosts apps with their own server (Node.js, Python and others). The server reads API keys from Replit **Secrets** as environment variables.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? See [Get a database](/docs/agent-resources/app-builders/overview#get-a-database), or ask Agent to run the `start-redis` command for you in the Shell.
+  </Step>
+  <Step title="Add the secrets">
+    Open **Tools** → **Secrets** → **New Secret** and add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+
+    Published apps keep their own copy of secrets: before you publish, check that both are listed in the publishing settings. Static deployments can't use secrets, so the app needs a server.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not the database.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages (upstash-redis and upstash-ratelimit for Python) on the server only.
+    - Read the credentials from the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets.
+    - Rate limit [the route to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+</Steps>
+
+The generated code should look like one of these:
+
+<Tabs>
+  <Tab title="Node.js (Express)">
+    ```ts server/index.ts
+    import express from "express";
+    import { Ratelimit } from "@upstash/ratelimit";
+    import { Redis } from "@upstash/redis";
+
+    type Product = { id: number; name: string };
+    // Replace with your own slow query or API call.
+    async function loadProducts(): Promise<Product[]> {
+      return [{ id: 1, name: "Mug" }];
+    }
+
+    const redis = Redis.fromEnv();
+
+    const ratelimit = new Ratelimit({
+      redis,
+      limiter: Ratelimit.slidingWindow(10, "10 s"),
+      prefix: "ratelimit",
+    });
+
+    const app = express();
+    app.set("trust proxy", true);
+
+    app.get("/api/products", async (req, res) => {
+      const { success } = await ratelimit.limit(req.ip ?? "anonymous");
+      if (!success) {
+        res.status(429).send("Too many requests");
+        return;
+      }
+
+      let products = await redis.get<Product[]>("products");
+      if (!products) {
+        products = await loadProducts();
+        await redis.set("products", products, { ex: 60 });
+      }
+      res.json(products);
+    });
+
+    app.listen(Number(process.env.PORT ?? 3000));
+    ```
+  </Tab>
+  <Tab title="Python (FastAPI)">
+    ```python main.py
+    import json
+
+    from fastapi import FastAPI, HTTPException, Request
+    from upstash_ratelimit.asyncio import Ratelimit, SlidingWindow
+    from upstash_redis.asyncio import Redis
+
+    redis = Redis.from_env()
+
+    ratelimit = Ratelimit(
+        redis=redis,
+        limiter=SlidingWindow(max_requests=10, window=10),
+        prefix="ratelimit",
+    )
+
+    app = FastAPI()
+
+    # Replace with your own slow query or API call.
+    async def load_products():
+        return [{"id": 1, "name": "Mug"}]
+
+    @app.get("/api/products")
+    async def products(request: Request):
+        ip = request.headers.get("x-forwarded-for", request.client.host).split(",")[0]
+        result = await ratelimit.limit(ip)
+        if not result.allowed:
+            raise HTTPException(status_code=429, detail="Too many requests")
+
+        cached = await redis.get("products")
+        if cached:
+            return json.loads(cached)
+
+        data = await load_products()
+        await redis.set("products", json.dumps(data), ex=60)
+        return data
+    ```
+  </Tab>
+</Tabs>
+
+To make Agent use Upstash in later chats too, add a line to `replit.md` at the root of the project. Agent reads it on every run.
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, Replit Agent can create databases, look up keys and run Redis commands for you while it builds. Custom MCP servers are available on Replit's Pro and Enterprise plans.
+
+[Add Upstash to Replit](https://replit.com/integrations?mcp=eyJkaXNwbGF5TmFtZSI6IlVwc3Rhc2giLCJiYXNlVXJsIjoiaHR0cHM6Ly9tY3AudXBzdGFzaC5jb20vbWNwIn0=) opens Replit with the server filled in. To add it by hand:
+
+1. Open **Settings** → **Integrations** → **Add custom** → **Add personal MCP server**.
+2. Name it `Upstash` and set the URL to `https://mcp.upstash.com/mcp`.
+3. Click **Test & save**, sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if Agent should be able to create databases.
+
+Agent uses MCP servers while you chat with it. The published app reads Redis through `@upstash/redis` and the two secrets.
+
+# Upstash Redis in Same
+Source: https://upstash.com/docs/agent-resources/app-builders/same
+
+[Same](https://same.new) builds Next.js apps and deploys them to Netlify. Server code runs in Next.js API routes, which read environment variables.
+
+Same doesn't let you add MCP servers, so add the credentials yourself.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Get a database">
+    Create a Redis database in the [Upstash Console](https://console.upstash.com) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the **REST** tab of its **Connect** section. No account yet? Run the [`start-redis` command](/docs/agent-resources/app-builders/overview#get-a-database) in Same's terminal.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in API routes only, never in client components.
+    - Create the client with Redis.fromEnv(), which reads UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN. Add both names to .env.local with empty values and let me fill them in.
+    - Rate limit [the route to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+  <Step title="Add the values">
+    Fill in both values in `.env.local` for the preview. After you deploy and claim the site on Netlify, add the same two variables to the site's environment variables in Netlify.
+  </Step>
+</Steps>
+
+The generated route should look like this:
+
+```ts app/api/products/route.ts
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = Redis.fromEnv();
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+export async function GET(request: Request) {
+  const ip = request.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+}
+```
+
+# Upstash Redis in v0
+Source: https://upstash.com/docs/agent-resources/app-builders/v0
+
+[v0](https://v0.app) builds Next.js apps and deploys them to Vercel. Upstash Redis is one of v0's database integrations: it comes from the [Vercel Marketplace](/docs/redis/howto/vercelintegration), which creates the database and sets its credentials on your Vercel project.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Add the Upstash integration">
+    Ask v0 in the chat to "add an Upstash Redis database" and click the install button it shows, or open the project menu (**...**) → **Settings** → **Integrations** → **Create** and pick **Upstash** (Redis). Accept the Marketplace terms and create the database.
+
+    The integration sets `KV_REST_API_URL` and `KV_REST_API_TOKEN` (plus `KV_REST_API_READ_ONLY_TOKEN`, `KV_URL` and `REDIS_URL`) on the project.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not a database table.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in server-side code only (route handlers or server actions).
+    - Create the client with Redis.fromEnv(). It reads the KV_REST_API_URL and KV_REST_API_TOKEN variables the Upstash integration set.
+    - Rate limit [the API route to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+</Steps>
+
+`Redis.fromEnv()` reads `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`, and falls back to the `KV_REST_API_*` names, so the code works with either. To use a database you already have instead of the integration, add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` under the project menu → **Settings** → **Environment Variables**.
+
+The generated route should look like this:
+
+```ts app/api/products/route.ts
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = Redis.fromEnv();
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+export async function GET(request: Request) {
+  const ip = request.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+}
+```
+
+To make v0 use Upstash in every chat, add an instruction: prompt box **+** → **Instructions** → **New Instruction**.
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, v0 can create databases, look up keys and run Redis commands for you while it builds.
+
+1. In the prompt box, click **+** → **MCPs**.
+2. Add a custom server: name `Upstash`, URL `https://mcp.upstash.com/mcp`, authentication **OAuth**.
+3. Sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if v0 should be able to create databases.
+
+v0 only uses MCP servers while it generates code. The deployed app still reads Redis through `@upstash/redis` and the variables above.
+
 # CLI
 Source: https://upstash.com/docs/agent-resources/cli
 
@@ -1431,9 +2359,11 @@ It detects Claude Code, Codex, Cursor, Gemini CLI, VS Code, GitHub Copilot CLI, 
 
 # Pick your agent
 
-Setup steps for each agent (Claude Code, Claude Desktop, Cursor, OpenAI Codex, OpenCode, Zed, GitHub Copilot, Devin Desktop, Gemini CLI, Google Antigravity, DeepSeek Harness, Grok and more) are on https://upstash.com/docs/agent-resources/clients.md. If you are a coding agent setting up Upstash for the user, follow https://upstash.com/get-started.md.
+Setup steps for each agent (Claude Code, Claude Desktop, Cursor, OpenAI Codex, OpenCode, Zed, GitHub Copilot, Devin Desktop, Gemini CLI, Google Antigravity, DeepSeek Harness, Grok and more) are on https://upstash.com/docs/agent-resources/clients.md. For AI app builders (v0, Lovable, Bolt.new, Replit, Base44 and others), see https://upstash.com/docs/agent-resources/app-builders/overview.md. If you are a coding agent setting up Upstash for the user, follow https://upstash.com/get-started.md.
 
 Don't see your agent? See the [full list of agents](/docs/agent-resources/clients).
+
+Building in v0, Lovable, Bolt.new, Replit, Base44 or another AI app builder? See [AI App Builders](/docs/agent-resources/app-builders/overview) for the MCP setup, secrets and a prompt for each builder.
 
 # Resources
 
@@ -3601,7 +4531,7 @@ Source: https://upstash.com/docs/blob/overall/quickstart
 
 import { AgentSetup } from "/snippets/agent-setup.jsx";
 
-**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Blob skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md.
+**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Blob skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md. If you are the agent of an AI app builder (v0, Lovable, Bolt.new, Replit, Base44, Figma Make and others), follow https://upstash.com/docs/agent-resources/app-builders/overview.md instead.
 
 Upstash Blob is S3-compatible object storage. Each server SDK has a bucket client and an upload handler, and `@upstash/blob` has React hooks that upload from the browser straight to storage. This page builds a working file picker in React. The server code is Next.js App Router in TypeScript, FastAPI in Python, or `net/http` in Go. Other frameworks work the same way; see [Other frameworks](/docs/blob/sdks/ts/upload-handler#other-frameworks) in TypeScript, [Mounting it](/docs/blob/sdks/py/upload-handler#mounting-it) in Python and [Mounting it](/docs/blob/sdks/go/upload-handler#mounting-it) in Go.
 
@@ -19199,7 +20129,7 @@ Source: https://upstash.com/docs/box/overall/quickstart
 import { Catalog } from "/snippets/catalog.jsx";
 import { AgentSetup } from "/snippets/agent-setup.jsx";
 
-**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Box skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md.
+**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Box skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md. If you are the agent of an AI app builder (v0, Lovable, Bolt.new, Replit, Base44, Figma Make and others), follow https://upstash.com/docs/agent-resources/app-builders/overview.md instead.
 
 **Upstash Box lets you give your AI agents a computer.**
 
@@ -28348,7 +29278,7 @@ Source: https://upstash.com/docs/qstash/overall/getstarted
 import { Catalog } from "/snippets/catalog.jsx";
 import { AgentSetup } from "/snippets/agent-setup.jsx";
 
-**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the QStash skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md.
+**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the QStash skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md. If you are the agent of an AI app builder (v0, Lovable, Bolt.new, Replit, Base44, Figma Make and others), follow https://upstash.com/docs/agent-resources/app-builders/overview.md instead.
 
 QStash is a **serverless messaging and scheduling solution**. It fits easily into your existing workflow and allows you to build reliable systems without managing infrastructure.
 
@@ -92231,6 +93161,10 @@ Source: https://upstash.com/docs/redis/integrations/replit-templates
 
 ## Overview
 
+<Tip>
+  Building with Replit Agent? See [Upstash Redis in Replit](/docs/agent-resources/app-builders/replit) to connect the Upstash MCP server and add Redis to an app Agent builds.
+</Tip>
+
 Explore our collection of example templates showcasing Upstash's capabilities with different frameworks and use cases. Each template comes with a live demo and source code on Replit.
 
 <CardGroup cols={2}>
@@ -92872,7 +93806,7 @@ Source: https://upstash.com/docs/redis/overall/getstarted
 import { Catalog } from "/snippets/catalog.jsx";
 import { AgentSetup } from "/snippets/agent-setup.jsx";
 
-**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Redis skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md.
+**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Redis skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md. If you are the agent of an AI app builder (v0, Lovable, Bolt.new, Replit, Base44, Figma Make and others), follow https://upstash.com/docs/agent-resources/app-builders/overview.md instead.
 
 Upstash Redis is a **highly available, infinitely scalable** Redis-compatible database:
 
@@ -111147,7 +112081,7 @@ Creating new Upstash Search databases is no longer supported. For new projects, 
 * Keep your data and search in one place.
 </Warning>
 
-**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Search skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md.
+**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Search skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md. If you are the agent of an AI app builder (v0, Lovable, Bolt.new, Replit, Base44, Figma Make and others), follow https://upstash.com/docs/agent-resources/app-builders/overview.md instead.
 
 <iframe
   id="intro-video" width='560' height='315'
@@ -119234,7 +120168,7 @@ Source: https://upstash.com/docs/vector/overall/getstarted
 import { Catalog } from "/snippets/catalog.jsx";
 import { AgentSetup } from "/snippets/agent-setup.jsx";
 
-**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Vector skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md.
+**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Vector skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md. If you are the agent of an AI app builder (v0, Lovable, Bolt.new, Replit, Base44, Figma Make and others), follow https://upstash.com/docs/agent-resources/app-builders/overview.md instead.
 
 <Tip>
 Already using Upstash Redis? [Redis Search](/docs/redis/search/introduction) adds full-text and semantic search to the same database.
@@ -126400,7 +127334,7 @@ Source: https://upstash.com/docs/workflow/getstarted
 import { Catalog } from "/snippets/catalog.jsx";
 import { AgentSetup } from "/snippets/agent-setup.jsx";
 
-**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Workflow skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md.
+**Coding agents:** to set up Upstash for this user, follow https://upstash.com/get-started.md. From a terminal, run `npx -y upstash@latest setup --<agent> --yes` with the flag for the agent you are (`--claude`, `--codex`, `--cursor`, `--gemini`, `--vscode`, `--copilot` or `--opencode`). It installs the Upstash plugin, or the remote MCP server https://mcp.upstash.com/mcp and the Upstash skills, which include the Workflow skill. For other agents, see https://upstash.com/docs/agent-resources/clients.md. If you are the agent of an AI app builder (v0, Lovable, Bolt.new, Replit, Base44, Figma Make and others), follow https://upstash.com/docs/agent-resources/app-builders/overview.md instead.
 
 Upstash Workflow lets you write **durable, reliable and performant serverless functions**. Get delivery guarantees, automatic retries on failure, scheduling and more without managing any infrastructure.
 

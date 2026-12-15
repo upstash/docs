@@ -1,0 +1,77 @@
+---
+title: "Upstash Redis in v0"
+sidebarTitle: "v0"
+description: "Add Upstash Redis to a v0 app through the Vercel Marketplace, and connect the Upstash MCP server to v0's chat."
+---
+
+[v0](https://v0.app) builds Next.js apps and deploys them to Vercel. Upstash Redis is one of v0's database integrations: it comes from the [Vercel Marketplace](/redis/howto/vercelintegration), which creates the database and sets its credentials on your Vercel project.
+
+## Add Redis to your app
+
+<Steps>
+  <Step title="Add the Upstash integration">
+    Ask v0 in the chat to "add an Upstash Redis database" and click the install button it shows, or open the project menu (**...**) → **Settings** → **Integrations** → **Create** and pick **Upstash** (Redis). Accept the Marketplace terms and create the database.
+
+    The integration sets `KV_REST_API_URL` and `KV_REST_API_TOKEN` (plus `KV_REST_API_READ_ONLY_TOKEN`, `KV_URL` and `REDIS_URL`) on the project.
+  </Step>
+  <Step title="Paste the prompt">
+    ```text
+    Add rate limiting and caching with Upstash Redis. Use Upstash Redis for both, not a database table.
+
+    - Use the @upstash/redis and @upstash/ratelimit packages in server-side code only (route handlers or server actions).
+    - Create the client with Redis.fromEnv(). It reads the KV_REST_API_URL and KV_REST_API_TOKEN variables the Upstash integration set.
+    - Rate limit [the API route to protect] to 10 requests per 10 seconds per user (the user id when signed in, the IP address otherwise) with a sliding window, and return HTTP 429 when the limit is hit.
+    - Cache [the slow query or API call] in Redis for 60 seconds.
+    ```
+  </Step>
+</Steps>
+
+`Redis.fromEnv()` reads `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`, and falls back to the `KV_REST_API_*` names, so the code works with either. To use a database you already have instead of the integration, add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` under the project menu → **Settings** → **Environment Variables**.
+
+The generated route should look like this:
+
+```ts app/api/products/route.ts
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+
+type Product = { id: number; name: string };
+// Replace with your own slow query or API call.
+async function loadProducts(): Promise<Product[]> {
+  return [{ id: 1, name: "Mug" }];
+}
+
+const redis = Redis.fromEnv();
+
+const ratelimit = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "10 s"),
+  prefix: "ratelimit",
+});
+
+export async function GET(request: Request) {
+  const ip = request.headers.get("x-forwarded-for")?.split(",")[0] ?? "anonymous";
+  const { success } = await ratelimit.limit(ip);
+  if (!success) {
+    return new Response("Too many requests", { status: 429 });
+  }
+
+  let products = await redis.get<Product[]>("products");
+  if (!products) {
+    products = await loadProducts();
+    await redis.set("products", products, { ex: 60 });
+  }
+  return Response.json(products);
+}
+```
+
+To make v0 use Upstash in every chat, add an instruction: prompt box **+** → **Instructions** → **New Instruction**.
+
+## Connect the Upstash MCP server
+
+With the MCP server connected, v0 can create databases, look up keys and run Redis commands for you while it builds.
+
+1. In the prompt box, click **+** → **MCPs**.
+2. Add a custom server: name `Upstash`, URL `https://mcp.upstash.com/mcp`, authentication **OAuth**.
+3. Sign in to Upstash on the consent screen and pick the account to connect. Leave **Read-only** off if v0 should be able to create databases.
+
+v0 only uses MCP servers while it generates code. The deployed app still reads Redis through `@upstash/redis` and the variables above.
