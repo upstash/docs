@@ -77,7 +77,8 @@ async fn main() -> Result<(), Error> {
         .install_default()
         .expect("could not install the rustls crypto provider");
 
-    // Runs once per execution environment: warm invocations reuse the connection.
+    // Runs once per execution environment: warm invocations reuse the connection
+    // while it stays open.
     let client = redis::Client::open(std::env::var("REDIS_URL")?)?;
     let redis = client.get_connection_manager().await?;
 
@@ -93,6 +94,12 @@ connection in `main` means only the cold start pays for the TLS handshake;
 warm invocations send their command over the open connection. Cloning a
 `ConnectionManager` is cheap and shares that connection.
 
+The connection can still close between invocations: Lambda freezes idle
+environments, and Redis or the network may drop a connection that sat idle.
+The invocation that finds it closed fails, and `ConnectionManager` reconnects
+for the next one. Don't retry `INCR` blindly after such an error, since the
+command may already have run and the retry would count the request twice.
+
 Each concurrent execution environment holds one connection, so the number of
 open connections follows your function's concurrency. If you run thousands of
 concurrent instances, check the connection limit of your
@@ -103,7 +110,13 @@ shows a small REST client in Rust.
 
 ## Run Locally
 
-Put the connection string in a `.env` file:
+Add `.env` to `.gitignore` before saving your Redis connection string in `.env`:
+
+```shell
+echo ".env" >> .gitignore
+```
+
+Then put the connection string in it:
 
 ```shell .env
 REDIS_URL="rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:6379"

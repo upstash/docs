@@ -73,11 +73,11 @@ The redis-rs features matter:
 Replace `src/main.rs`:
 
 ```rust src/main.rs
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode},
     routing::get,
 };
@@ -161,15 +161,20 @@ async fn is_allowed(
 
 async fn limited(
     State(mut redis): State<ConnectionManager>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<&'static str, AppError> {
-    // Fly.io puts the client's IP address in the Fly-Client-IP header.
-    let ip = headers
-        .get("fly-client-ip")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("anonymous");
+    // Trust Fly-Client-IP only on Fly.io, where Fly Proxy sets it. Anywhere else
+    // a client can send the header itself, so use the socket's peer address.
+    let fly_client_ip = std::env::var_os("FLY_APP_NAME")
+        .and_then(|_| headers.get("fly-client-ip"))
+        .and_then(|value| value.to_str().ok());
+    let ip = match fly_client_ip {
+        Some(ip) => ip.to_string(),
+        None => peer.ip().to_string(),
+    };
 
-    if !is_allowed(&mut redis, ip, 10, 60).await.map_err(internal_error)? {
+    if !is_allowed(&mut redis, &ip, 10, 60).await.map_err(internal_error)? {
         return Err((StatusCode::TOO_MANY_REQUESTS, "Too many requests".to_string()));
     }
     Ok("You are within the limit.")
@@ -200,7 +205,9 @@ async fn main() {
         .await
         .unwrap();
     println!("Listening on port {port}");
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .unwrap();
 }
 ```
 
@@ -213,8 +220,13 @@ delete the key (`redis.del(&key)`) so the next request loads the new value.
 No. `ConnectionManager` multiplexes all commands over one connection, and
 cloning it is cheap: every clone shares that connection. Axum clones the state
 for each request, so each handler gets its own handle without opening new
-connections. If the connection drops, the manager reconnects on the next
-command.
+connections.
+
+If the connection drops, for example when Redis closes it after it sat idle,
+the command that finds it broken still fails, and the manager reconnects in
+the background for the commands after it. That request returns a `500` here.
+Retry only commands that are safe to run twice: retrying `INCR` blindly can
+count one visit twice.
 
 You need more than one connection only for commands that block a connection,
 such as `BLPOP` or `SUBSCRIBE`. For those, enable the redis-rs `bb8` feature
@@ -226,6 +238,13 @@ The `is_allowed` function above is a fixed window limiter. It runs `INCR` and
 `EXPIRE ... NX` in one `MULTI`/`EXEC` transaction, so the counter and its
 expiry are set together in one round trip. `/limited` allows 10 requests per
 minute per client IP and returns `429 Too Many Requests` after that.
+
+The client IP comes from the `Fly-Client-IP` header on Fly.io, where
+[Fly Proxy](https://fly.io/docs/networking/request-headers/) sets it, and from
+the TCP peer address everywhere else. Behind another reverse proxy or load
+balancer, the peer is the proxy, so every client would share one limit: read
+the client IP from the header that proxy sets instead, and only when requests
+can reach the app through that proxy alone.
 
 For other algorithms (sliding window, token bucket) and the tradeoffs between
 them, see the [Ratelimit algorithms](/redis/sdks/ratelimit-ts/algorithms) page.
