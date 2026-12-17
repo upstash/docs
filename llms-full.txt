@@ -89916,9 +89916,10 @@ it once at startup and share it; never create a client per request. Opening a
 connection costs a TCP and a TLS handshake, about 20 ms from a server in the
 same region, while a command on an open connection takes about 1 ms.
 
-The pool opens connections as it needs them, up to `PoolSize`, which defaults
-to 10 per CPU. When all of them are busy, the next command waits for one to
-free up. Every open connection counts toward your database's
+The pool opens connections as it needs them. `PoolSize` (10 per CPU by
+default) is the base size of the main pool and `MaxActiveConns` is its hard
+cap; with the cap set, a command that finds every connection busy waits for
+one to free up. Every open connection counts toward your database's
 [concurrent connection limit](/docs/redis/troubleshooting/max_concurrent_connections),
 so set the pool size from how many commands you run at once, not from the
 number of CPUs. Set the options before `redis.NewClient`, and add `"time"` to
@@ -89930,7 +89931,8 @@ if err != nil {
 	panic(err)
 }
 
-opt.PoolSize = 20                     // most connections open at once; more callers wait
+opt.PoolSize = 20                     // base size of the main pool
+opt.MaxActiveConns = 20               // never more than 20 main-pool connections; more callers wait
 opt.MinIdleConns = 2                  // keep a few open so requests skip the handshake
 opt.ConnMaxIdleTime = 5 * time.Minute // close connections that sit idle longer
 opt.PipelinePoolSize = -1             // run pipelines on the same pool (see below)
@@ -89943,8 +89945,10 @@ had to wait for one. Many commands at once can also go in one round trip with
 [`rdb.Pipelined`](https://pkg.go.dev/github.com/redis/go-redis/v9#Client.Pipelined).
 Since v9.24, go-redis sends pipelines over a second pool of up to
 `PipelinePoolSize` connections (10 by default), on top of `PoolSize`.
-`PipelinePoolSize = -1` keeps pipelines in the main pool, so `PoolSize` is the
-most connections the client opens.
+`PipelinePoolSize = -1` keeps pipelines in the main pool, so `MaxActiveConns`
+caps the connections commands and pipelines use. Pub/Sub is separate: each
+`Subscribe` holds one more connection of its own, so the client-wide count is
+the main pool plus one per active subscription.
 
 On AWS Lambda and similar platforms, each instance serves one request at a
 time, so a pool of 1 or 2 is enough. See the

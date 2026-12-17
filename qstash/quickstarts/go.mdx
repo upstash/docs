@@ -37,12 +37,14 @@ go get github.com/upstash/qstash-go
 ## How do I publish and receive QStash messages in Go?
 
 Create `main.go`. `POST /enqueue` publishes a job, and QStash delivers it to
-`POST /process`:
+`POST /process`. Only callers holding `ENQUEUE_SECRET` may enqueue, so a public
+deploy doesn't let anyone spend your QStash quota:
 
 ```go main.go
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"log"
@@ -62,11 +64,21 @@ func main() {
 	}
 	receiver := qstash.NewReceiverWithEnv()
 
+	enqueueSecret := os.Getenv("ENQUEUE_SECRET")
+	if enqueueSecret == "" {
+		log.Fatal("ENQUEUE_SECRET must be set")
+	}
+
 	// The public address of this app, such as https://my-app.example.com.
 	baseURL := os.Getenv("BASE_URL")
 
 	// Enqueue a job: QStash calls POST /process with the body, retrying on failure.
 	http.HandleFunc("POST /enqueue", func(w http.ResponseWriter, r *http.Request) {
+		auth := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(auth, []byte("Bearer "+enqueueSecret)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		res, err := client.PublishJSON(qstash.PublishJSONOptions{
 			Url:  baseURL + "/process",
 			Body: map[string]any{"email": "user@example.com", "template": "welcome"},
@@ -80,9 +92,10 @@ func main() {
 
 	// QStash delivers the job here. Reject anything without a valid signature.
 	http.HandleFunc("POST /process", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
+		// The body is read before the signature is checked, so cap its size.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, "body too large or unreadable", http.StatusRequestEntityTooLarge)
 			return
 		}
 		err = receiver.Verify(qstash.VerifyOptions{
@@ -119,7 +132,12 @@ func main() {
 the JWT in the `Upstash-Signature` header against your signing keys, the raw
 body and the URL QStash called. Any request that QStash didn't sign gets a
 `401`. Verify the body before parsing it, and pass the bytes exactly as they
-arrived.
+arrived. The body is read before it is verified, so `http.MaxBytesReader`
+caps it at 64 KiB; raise the limit if your jobs carry larger payloads.
+
+`/enqueue` stands in for whatever starts a job in your app. Here it checks a
+shared secret; in a real app, start jobs from routes your users are already
+authorized for.
 
 A `2xx` response tells QStash the job is done. Any other status, or a timeout,
 makes QStash retry the call later. See
@@ -140,13 +158,14 @@ app. The dev server runs on your machine, so it can call `localhost`:
 
 ```shell
 export QSTASH_URL=... QSTASH_TOKEN=... QSTASH_CURRENT_SIGNING_KEY=... QSTASH_NEXT_SIGNING_KEY=...
-BASE_URL=http://127.0.0.1:9090 PORT=9090 go run .
+export BASE_URL=http://127.0.0.1:9090 ENQUEUE_SECRET=dev-secret
+PORT=9090 go run .
 ```
 
 Enqueue a job:
 
 ```shell
-curl -X POST http://127.0.0.1:9090/enqueue
+curl -X POST http://127.0.0.1:9090/enqueue -H "Authorization: Bearer dev-secret"
 # {"messageId":"msg_..."}
 ```
 
@@ -167,14 +186,19 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:9090/process -
 
 A schedule publishes the same message on a cron expression. Create it once,
 for example from a setup script or a deploy step (this uses `fmt`, `os` and
-`qstash`):
+`qstash`). Run it in a shell where the QStash variables and `BASE_URL` are
+exported, as above:
 
 ```go
+baseURL := os.Getenv("BASE_URL")
+if baseURL == "" {
+	panic("BASE_URL must be set to the app's public address")
+}
 client := qstash.NewClientWithEnv()
 
 // Call POST /process every day at 03:00 UTC.
 scheduleID, err := client.Schedules().CreateJSON(qstash.ScheduleJSONOptions{
-	Destination: os.Getenv("BASE_URL") + "/process",
+	Destination: baseURL + "/process",
 	Cron:        "0 3 * * *",
 	Body:        map[string]any{"email": "admin@example.com", "template": "daily-report"},
 })
@@ -190,12 +214,14 @@ the cron syntax and time zones.
 
 ## Deploy
 
-Deploy the app to any host and set five environment variables:
+Deploy the app to any host and set six environment variables:
 
 - `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY`
   from the [Upstash Console](https://console.upstash.com/qstash)
 - `BASE_URL`, the public HTTPS address of the app, such as
   `https://my-app.example.com`
+- `ENQUEUE_SECRET`, a long random value that callers of `/enqueue` send as a
+  bearer token
 - `PORT`, if your host doesn't set it
 
 Without `QSTASH_URL`, the SDK uses the EU region. If your QStash user is in
