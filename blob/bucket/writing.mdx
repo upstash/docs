@@ -1,6 +1,6 @@
 ---
 title: "Writing"
-description: "put, unique paths, metadata, conditional writes, copy and move, and signed upload URLs."
+description: "put, unique paths, metadata, download names and encodings, conditional writes, checksums, copy and move, and signed upload URLs."
 ---
 
 This page covers every way to write an object from your server: `put` for bytes you have, `copy` and `move` to rearrange them, a JSON read-modify-write, and signed upload URLs to hand one write to somebody else.
@@ -46,6 +46,8 @@ Every option is optional.
 | Size | what the body carries | The exact length in bytes, for a stream whose size is not otherwise known. |
 | Allow overwrite | on | Off refuses the write if something is already at the path. The refusal is `already_exists`. Unlike Vercel Blob, the default overwrites, so `put` stays safe to retry. |
 | If unchanged | none | An etag. The write fails with `conflict` if the object changed since you read it. |
+| SHA-256, SHA-1, MD5 | none | The digest the body must have, one per write. Storage refuses a body that does not match with `checksum_mismatch` and stores nothing. TypeScript only. See [Checksums](#checksums). |
+| Download as, encoding, language | none | How the file is presented when it is read: a filename to save it as, the compression its bytes are already in, its language. TypeScript only. See [Download name, compression and language](#download-name-compression-and-language). |
 | Multipart | the [multipart threshold](/blob/uploads/large-files#the-multipart-threshold) | Bodies over this size go up in parts. Set it on to always use parts, or off to never use them. See [Large bodies](#large-bodies). |
 
 Sizes are byte counts like `4096`, `'20mb'`, or `'32MiB'` ([Types](/blob/reference/types#size)). The content type grammar and wildcards are on [Constraints](/blob/uploads/constraints).
@@ -326,12 +328,12 @@ bucket.Put(ctx, "u/7/profile.json", next, &blob.PutOptions{
 
 Turning allow-overwrite off refuses the write if anything is already at the path, with `already_exists` carrying the etag and size of what is there. If-unchanged takes an etag you read and refuses with `conflict` if somebody else wrote first. Both are enforced by storage, so there is no race window.
 
-Both turn multipart off, so a conditional write of a large body goes up as one request. Combining either with multipart forced on is refused with `invalid_input`:
+Both turn multipart off, so a conditional write of a large body goes up as one request. Combining either with multipart forced on is refused with `invalid_input`, and so is a body over the single-PUT ceiling of about 5 GiB with `too_large`:
 
 <CodeGroup>
 ```ts TypeScript
 await bucket.put("big.bin", body, { allowOverwrite: false, multipart: true })
-// BlobError: Multipart: allowOverwrite: false and ifUnchanged are single-PUT only
+// BlobError: Multipart: allowOverwrite: false, ifUnchanged, md5, sha1 and sha256 are single-PUT only
 ```
 
 ```python Python
@@ -347,6 +349,63 @@ bucket.Put(ctx, "big.bin", body, &blob.PutOptions{
 // *blob.Error: Multipart: NoOverwrite and IfUnchanged are single-PUT only
 ```
 </CodeGroup>
+
+---
+
+## Checksums
+
+```ts TypeScript
+// The digest the uploader declared, such as one from a release manifest.
+await bucket.put("releases/v2.tar.gz", body, { sha256: manifest.sha256 })
+
+// A body that does not match is refused and nothing is stored:
+// BlobError: The body did not match its sha256 -- code 'checksum_mismatch', status 400
+
+// SHA-1 and MD5 work the same way.
+await bucket.put("releases/v2.tar.gz", body, { md5: manifest.md5 })
+```
+
+A checksum is a fingerprint of the file's bytes. Pass the one you expect, and storage hashes the bytes it receives and compares. If a byte got lost or changed on the way, it refuses the write with `checksum_mismatch`: nothing is stored, and an object already at the path is left as it was. The SDK does not hash the body itself, so a stream still goes straight through.
+
+| Option | Hex | Raw bytes (`ArrayBuffer` or `Uint8Array`) |
+| --- | --- | --- |
+| `sha256` | 64 characters, either case | 32 |
+| `sha1` | 40 characters | 20 |
+| `md5` | 32 characters | 16 |
+
+Anything else is refused with `invalid_input` before a request is made. Pass one per write: storage checks a single digest, so two of them are refused with `invalid_input` too.
+
+A checksum covers the whole object, so, like the conditional writes, it is single-PUT only: the body goes up as one request whatever its size, up to about 5 GiB. Combining it with multipart forced on is refused with `invalid_input`. It works with every other option, including the conditional writes, which storage checks first.
+
+Storage keeps a SHA-256 or SHA-1 with the object, and `info` and `get` hand it back as hex in `sha256` or `sha1`. It keeps no MD5, but for an object written in one request the etag already is the MD5. A `copy` or `move` that passes any option rewrites the object's headers, and the digest is not carried over.
+
+Only the TypeScript SDK takes a checksum.
+
+---
+
+## Download name, compression and language
+
+```ts TypeScript
+// The browser saves this file as "Q3 report.pdf" instead of opening it.
+await bucket.put("reports/9f3c.pdf", pdf, { contentType: "application/pdf", downloadAs: "Q3 report.pdf" })
+
+// Bytes you compressed at build time, served compressed and unpacked by the browser.
+await bucket.put("assets/app.js", gzippedBytes, { contentType: "text/javascript", encoding: "gzip" })
+
+await bucket.put("legal/terms.html", html, { contentType: "text/html", language: "de" })
+```
+
+Three options decide how the file is presented whenever it is read, through its public URL, a signed read URL or [`serve`](/blob/bucket/reading#serve):
+
+| Option | Stored as | What it does |
+| --- | --- | --- |
+| `downloadAs` | `Content-Disposition: attachment` | The browser saves the file under this name instead of showing it. Unicode names arrive intact. Same as `downloadAs` on a [signed read URL](/blob/bucket/reading#download-filename), but stored with the file. |
+| `encoding` | `Content-Encoding` | The compression the bytes are already in, such as `gzip` or `br`. The SDK does not compress anything: you pass bytes that are already compressed, and the browser decompresses them. |
+| `language` | `Content-Language` | The language of the content, such as `en` or `de-CH`. |
+
+`put`, [signed upload URLs](#signed-upload-urls), [`copy` and `move`](#copy-and-move) and a [multipart upload](/blob/uploads/large-files#step-by-step-from-the-server) all take them, and `info` and `get` read them back. With an encoding, `contentTypes` checks only the declared type, since compressed bytes say nothing about what is inside them; and `get` hands back the bytes still compressed, see [Stored encodings](/blob/bucket/reading#stored-encodings).
+
+A value that cannot be a header, such as an encoding with a space in it, is refused with `invalid_input`. TypeScript only.
 
 ---
 
@@ -437,8 +496,9 @@ Every option is optional, and `move` takes the same ones as `copy`. Names and ty
 | Content type | the source's | What the destination is stored as. |
 | Cache | the source's, else the bucket default | The `Cache-Control` the destination is stored with. |
 | Metadata | the source's | Replaces the metadata outright. It is not merged with the source's. |
+| Download as, encoding, language | the source's | See [Download name, compression and language](#download-name-compression-and-language). TypeScript only. |
 
-With no options the destination is an exact copy. Passing any one of them makes storage rewrite all three, so the SDK reads the other two off the source first and sends them back unchanged.
+With no options the destination is an exact copy. Passing any one of them makes storage rewrite all of them, so the SDK reads the rest off the source first and sends them back unchanged.
 
 A move is not atomic. If the copy lands and the delete fails, `move` throws `move_left_a_copy` and keeps both objects. Retry the source delete to recover; see [Deleting](/blob/bucket/deleting#move-leaves-a-copy-on-failure).
 
@@ -467,6 +527,8 @@ A body over the [multipart threshold](/blob/uploads/large-files#the-multipart-th
 - A single PUT cannot carry more than about 5 GiB. Multipart off on a body that big throws `too_large`.
 - Parts are sent four at a time, fewer for bodies over about 3 GB to bound the memory held by buffered parts. Any failure aborts the whole upload before throwing, so nothing is left behind.
 - A body that does not match a declared size throws `invalid_input`.
+
+To send a large file in pieces yourself, across several requests or from somewhere other than your server, start a multipart upload with `multipart`. See [Step by step from the server](/blob/uploads/large-files#step-by-step-from-the-server). TypeScript only.
 
 ---
 
@@ -538,12 +600,15 @@ Every option is optional.
 | Metadata | none | Written as `x-amz-meta-*`, under the same rules as `put`. |
 | Size | none, any length | Pins the body's exact length, so a URL handed out for one file cannot upload another size. |
 | Allow overwrite | on | Off refuses the upload if something is already at the path. |
+| Download as, encoding, language | none | Stored with the object, see [Download name, compression and language](#download-name-compression-and-language). TypeScript only. |
 
 The returned headers are signed into the URL and must be sent verbatim. Drop one, change one, or add one, and storage answers 403. That is what stops the uploader from changing metadata.
 
 The returned expiry may be sooner than what you asked for. Cache the link until then rather than computing your own deadline; see [Use the returned expiry](/blob/bucket/reading#use-the-returned-expiry).
 
-For a browser upload, use the [upload handler](/blob/uploads/upload-handler) instead. A signed URL is one PUT: no multipart, no resume, and nothing tells your server it happened.
+For a browser upload, use the [upload handler](/blob/uploads/upload-handler) instead. A signed URL is one PUT: nothing resumes it, and nothing tells your server it happened.
+
+In TypeScript a signed URL can also carry one part of a multipart upload you started: pass `uploadId` and `part`. See [Signed part URLs](/blob/uploads/large-files#signed-part-urls).
 
 ---
 
