@@ -4,7 +4,7 @@ title: "Box Basics"
 
 Every Upstash Box is a **durable execution environment** for AI workloads. Each box is an isolated container with its own filesystem, shell, network stack, and optional coding agent. You send prompts or commands, the box executes them, and you get back structured results without managing infrastructure.
 
-Boxes are billed per active CPU time (not idle time), state persists across runs, and you can choose from Node, Python, Go or other runtimes. By default, a box auto-pauses when idle and can be resumed days or even weeks later. If you enable `keepAlive`, the box stays on between sessions for always-available workloads.
+Boxes are billed per active CPU time (not idle time) plus storage for the disk they keep, state persists across runs, and you can choose from Node, Python, Go or other runtimes. By default, a box auto-pauses when idle and can be resumed days or even weeks later. If you enable `keepAlive`, the box stays on between sessions for always-available workloads.
 
 Looking for inspiration? Check out the [Use Cases](/box/overall/use-cases) page.
 
@@ -16,7 +16,7 @@ Every box is a self-contained environment with five capabilities:
 
 | Module         | Description                                                  |
 | -------------- | ------------------------------------------------------------ |
-| **Agent**      | Run a coding agent (Claude Code or Codex)                    |
+| **Agent**      | Run a coding agent (Claude Code, Codex, OpenCode, Cursor, Antigravity, or a custom agent) |
 | **Git**        | Clone repos, inspect diffs, and open pull requests           |
 | **Shell**      | Execute OS-level commands, or hold one open with [live sessions](/box/overall/live-sessions) |
 | **Filesystem** | Upload, write, read, list, download, and manage files inside the box |
@@ -62,7 +62,7 @@ box = Box.create(runtime="node-alpine")
 
 Every Upstash Box comes with built-in coding agent harnesses. You don't need to bring your own agent framework or wire up tool calls. The box already knows how to give an agent access to its shell, filesystem, and git, and how to stream output back to you.
 
-We currently support Claude Code and Codex as native agents inside of a box. You choose a model when creating a box.
+We currently support Claude Code, Codex, OpenCode, Cursor, and Antigravity as native agents inside of a box, and you can bring your own with a [custom agent](/box/overall/custom-agent). You choose a harness and model when creating a box.
 
 For more details, see the [Agent](/box/overall/agent) page.
 
@@ -90,21 +90,23 @@ When you create a box, Upstash provisions a new isolated container with its own 
 
 If the box has an [init command](/box/overall/quickstart#init-command), the box runs it once after the container starts, on create, on resume, and after a snapshot restore.
 
-### 2. Running
+### 2. Idle and Running
 
-The box automatically enters Running state after creation. Your agent can run bash commands, read and write files, interact with git, and make outbound network requests. `stdout` and `stderr` stream back in real-time.
+Once provisioning finishes, the box is `idle` and ready for work. While an agent run or command executes, the box is `running`. Your agent can run bash commands, read and write files, interact with git, and make outbound network requests. `stdout` and `stderr` stream back in real-time.
 
-If a box sits idle with no active commands, it automatically transitions to Paused after an idle timeout. Free plans auto-pause sooner than paid plans. If `keepAlive` is enabled, it stays on instead.
+The full set of statuses is `creating`, `idle`, `running`, `paused`, `error`, and `deleted`.
+
+If a box sits idle with no active commands, it automatically transitions to Paused: after 1 hour on the free plan and 6 hours on paid plans. If `keepAlive` is enabled, it stays on instead.
 
 ### 3. Paused
 
 While a box is paused, it releases its compute resources but preserves the filesystem and environment. You can resume it explicitly or simply send new work to wake it back up.
 
-By default, boxes are billed only on active usage, so a paused box does not incur active compute costs. Boxes with `keepAlive` enabled do not use pause/resume.
+By default, boxes are billed only on active usage, so a paused box does not incur active compute costs. Its disk is still billed as storage. Boxes with `keepAlive` enabled do not use pause/resume.
 
 ### 4. Snapshot
 
-Snapshots capture the full workspace state of a box at a point in time. They let you checkpoint a working environment and later create a new box from that exact state.
+Snapshots capture the full workspace state of a box at a point in time. They let you checkpoint a working environment and later create a new box from that state. Some settings, such as network policy and a directly passed agent API key, are not inherited by the restored box.
 
 Learn more in [Snapshots](/box/overall/snapshots).
 
@@ -164,23 +166,23 @@ same_box = Box.get_by_name("my-worker")
 
 This is the core lifecycle entrypoint for dashboards, background workers, and apps that persist a box ID or name between requests.
 
-If you want to open an interactive shell directly, you can also connect over SSH:
+If you want an interactive shell, open the box's **Terminal** tab in the [Upstash Console](https://console.upstash.com/box). To use your own terminal, connect over SSH:
 
 ```bash
 ssh <box-id>@us-east-1.box.upstash.com
 ```
 
-Use your **Box API key** as the SSH password.
+Use your **Box API key** as the SSH password, or [add an SSH key](/box/overall/shell#ssh-keys).
 
 ### Box size
 
 Boxes have configurable resource sizes, set at creation time via the `size` option. Defaults to `"small"`.
 
-| Size     | CPU     | Memory |
-| -------- | ------- | ------ |
-| `small`  | 2 cores | 4 GB   |
-| `medium` | 4 cores | 8 GB   |
-| `large`  | 8 cores | 16 GB  |
+| Size     | CPU     | Memory | Storage |
+| -------- | ------- | ------ | ------- |
+| `small`  | 2 cores | 4 GB   | 10 GB   |
+| `medium` | 4 cores | 8 GB   | 20 GB   |
+| `large`  | 8 cores | 16 GB  | 30 GB   |
 
 <CodeGroup>
 ```typescript box.ts
@@ -326,14 +328,16 @@ Inside a box, the agent, shell, filesystem, and git all share the same isolated 
 
 ## Compute & Billing
 
-Boxes are billed on active usage by default. If `keepAlive` is enabled, billing switches to an always-on model because the box stays running between sessions.
+Boxes are billed for active usage by default: active CPU time, plus storage for the disk the box keeps. If `keepAlive` is enabled, billing switches to an always-on model because the box stays running between sessions.
+
+On a free plan, storage is not charged. On pay-as-you-go plans, storage is billed at **$0.10 per GB-month** for the workspace and root disk a box keeps, paused boxes included, measured hourly. A keep-alive box's monthly price covers its disk.
 
 Boxes are available in three sizes:
 
 | Size | CPU | Memory | Storage |
 | --- | --- | --- | --- |
-| `small` | 2 vCPU | 4 GB | 5 GB |
-| `medium` | 4 vCPU | 8 GB | 10 GB |
-| `large` | 8 vCPU | 16 GB | 20 GB |
+| `small` | 2 vCPU | 4 GB | 10 GB |
+| `medium` | 4 vCPU | 8 GB | 20 GB |
+| `large` | 8 vCPU | 16 GB | 30 GB |
 
 For exact pricing details, see the [pricing page](https://upstash.com/pricing/box). For keep-alive behavior, see [Keep Alive](/box/overall/keep-alive).

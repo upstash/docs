@@ -1,5 +1,6 @@
 ---
-title: Connect Your Client
+title: Connect Any Redis Client to Upstash Redis
+sidebarTitle: Connect Your Client
 ---
 
 Upstash works with Redis® API, that means you can use any Redis client with
@@ -153,6 +154,106 @@ print_r($redis->get("foo"));
 
 ## Go
 
+Go clients connect over TCP with TLS, using a `rediss://` URL. Build the URL
+from your database's endpoint, port and token:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT
+```
+
+For full apps, see the [Go quickstarts](/redis/quickstarts/go-fly).
+
+### go-redis
+
+**Library**: [go-redis](https://github.com/redis/go-redis)
+
+```shell
+go get github.com/redis/go-redis/v9
+```
+
+`redis.ParseURL` reads the URL, and the `rediss://` scheme turns on TLS, so no
+other options are needed:
+
+```go main.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	ctx := context.Background()
+
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		panic(err)
+	}
+	rdb := redis.NewClient(opt)
+	defer rdb.Close()
+
+	if err := rdb.Set(ctx, "foo", "bar", 0).Err(); err != nil {
+		panic(err)
+	}
+
+	value, err := rdb.Get(ctx, "foo").Result()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(value)
+}
+```
+
+#### Connection pool settings
+
+A `redis.Client` is a connection pool and is safe for concurrent use. Create
+it once at startup and share it; never create a client per request. Opening a
+connection costs a TCP and a TLS handshake, about 20 ms from a server in the
+same region, while a command on an open connection takes about 1 ms.
+
+The pool opens connections as it needs them. `PoolSize` (10 per CPU by
+default) is the base size of the main pool and `MaxActiveConns` is its hard
+cap; with the cap set, a command that finds every connection busy waits for
+one to free up. Every open connection counts toward your database's
+[concurrent connection limit](/redis/troubleshooting/max_concurrent_connections),
+so set the pool size from how many commands you run at once, not from the
+number of CPUs. Set the options before `redis.NewClient`, and add `"time"` to
+the imports:
+
+```go
+opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+if err != nil {
+	panic(err)
+}
+
+opt.PoolSize = 20                     // base size of the main pool
+opt.MaxActiveConns = 20               // never more than 20 main-pool connections; more callers wait
+opt.MinIdleConns = 2                  // keep a few open so requests skip the handshake
+opt.ConnMaxIdleTime = 5 * time.Minute // close connections that sit idle longer
+opt.PipelinePoolSize = -1             // run pipelines on the same pool (see below)
+
+rdb := redis.NewClient(opt)
+```
+
+`rdb.PoolStats()` reports how many connections are open and how often callers
+had to wait for one. Many commands at once can also go in one round trip with
+[`rdb.Pipelined`](https://pkg.go.dev/github.com/redis/go-redis/v9#Client.Pipelined).
+Since v9.24, go-redis sends pipelines over a second pool of up to
+`PipelinePoolSize` connections (10 by default), on top of `PoolSize`.
+`PipelinePoolSize = -1` keeps pipelines in the main pool, so `MaxActiveConns`
+caps the connections commands and pipelines use. Pub/Sub is separate: each
+`Subscribe` holds one more connection of its own, so the client-wide count is
+the main pool plus one per active subscription.
+
+On AWS Lambda and similar platforms, each instance serves one request at a
+time, so a pool of 1 or 2 is enough. See the
+[AWS Lambda quickstart](/redis/quickstarts/go-aws-lambda).
+
+### redigo
+
 **Library**: [redigo](https://github.com/gomodule/redigo)
 
 ```go
@@ -180,3 +281,111 @@ func main() {
   println(value)
 }
 ```
+
+## Rust
+
+Rust clients connect over TCP with TLS, using a `rediss://` URL. Build the URL
+from your database's endpoint, port and token:
+
+```text
+rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT
+```
+
+For a full app, see the [Rust quickstarts](/redis/quickstarts/rust-axum).
+
+### redis-rs
+
+**Library**: [redis-rs](https://github.com/redis-rs/redis-rs)
+
+TLS is behind Cargo features. `tokio-rustls-comp` adds TLS for the Tokio
+runtime, `tls-rustls-webpki-roots` bundles the root certificates (so the app
+also works in slim containers with no CA bundle), and `connection-manager`
+adds a connection that reconnects by itself:
+
+```toml Cargo.toml
+[dependencies]
+redis = { version = "1.8", features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
+rustls = "0.23"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust src/main.rs
+use redis::AsyncCommands;
+
+#[tokio::main]
+async fn main() -> redis::RedisResult<()> {
+    // Pick the crypto backend for TLS once, before the first connection.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("could not install the rustls crypto provider");
+
+    let client = redis::Client::open("rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT")?;
+
+    // A ConnectionManager reconnects on its own and is cheap to clone,
+    // so create one at startup and share it across tasks.
+    let mut con = client.get_connection_manager().await?;
+
+    let _: () = con.set("foo", "bar").await?;
+    let value: String = con.get("foo").await?;
+    println!("{value}");
+    Ok(())
+}
+```
+
+<Note>
+  The `rustls` dependency turns on its aws-lc-rs crypto backend. Without it,
+  rustls panics with "Could not automatically determine the process-level
+  CryptoProvider". The `install_default()` call picks that backend
+  explicitly, so TLS keeps working if another crate also enables rustls's
+  `ring` backend. To use OpenSSL instead of rustls, replace the TLS features
+  with `tokio-native-tls-comp` and drop the `rustls` dependency and the
+  `install_default()` call.
+</Note>
+
+You don't need a connection pool. A `ConnectionManager` multiplexes every
+command over one TLS connection, and clones share that connection, so pass a
+clone to each task or request handler. If you need several connections, for
+example for blocking commands such as `BLPOP`, enable the `bb8` feature and use
+the `bb8` pool.
+
+### fred
+
+**Library**: [fred](https://github.com/aembke/fred.rs)
+
+fred turns on TLS when the URL starts with `rediss://` and one of its TLS
+features is enabled. With `enable-rustls` it reads the system's CA
+certificates, so in a slim container image install `ca-certificates`:
+
+```toml Cargo.toml
+[dependencies]
+fred = { version = "10", features = ["enable-rustls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust src/main.rs
+use fred::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    let config = Config::from_url("rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT")?;
+    let pool = Builder::from_config(config).build_pool(4)?;
+    pool.init().await?;
+
+    let _: () = pool.set("foo", "bar", None, None, false).await?;
+    let value: String = pool.get("foo").await?;
+    println!("{value}");
+
+    pool.quit().await?;
+    Ok(())
+}
+```
+
+`build_pool(4)` opens four connections and sends commands to them round-robin.
+Use `build()` instead for a single client.
+
+### Rust on serverless and edge runtimes
+
+Cloudflare Workers and other WebAssembly runtimes can't open raw TCP
+connections the way these clients need. There, call the
+[Upstash REST API](/redis/features/restapi) over HTTPS instead. See
+[Rust on Cloudflare Workers](/redis/quickstarts/rust-cloudflare-workers).
