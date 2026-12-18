@@ -1462,12 +1462,12 @@ The agent can also bring up Prod Pack for a Redis database on its own. `redis_ge
     | `redis_set_daily_backup` | write | Turns daily backups on or off |
     | `redis_rename_database` | destructive | Renames a database, replacing its current name |
     | `redis_set_eviction` | destructive | Turns key eviction on or off |
-    | `redis_set_lua_strict_key_locking` | destructive | Turns [Lua strict key locking](/docs/redis/features/key-locking#lua-strict-key-locking) on or off for a global database; Lua scripts and functions that use undeclared keys or call `FLUSHDB` or `FLUSHALL` start failing |
+    | `redis_set_lua_strict_key_locking` | destructive | Turns [Lua strict key locking](/docs/redis/features/key-locking#lua-strict-key-locking) on or off; Lua scripts and functions that use undeclared keys or call `FLUSHDB` or `FLUSHALL` start failing |
     | `redis_set_auto_upgrade` | destructive | Turns automatic plan upgrade on or off |
     | `redis_change_plan` | destructive | Moves a database to pay-as-you-go or a fixed tier, optionally setting Prod Pack and auto-upgrade too |
     | `redis_set_prod_pack` | destructive | Turns the Prod Pack add-on on or off |
     | `redis_set_budget` | destructive | Sets the monthly spending cap of a pay-as-you-go database |
-    | `redis_update_read_regions` | destructive | Replaces a global database's read regions with the list you give it, at most once every 30 minutes |
+    | `redis_update_read_regions` | destructive | Replaces a database's read regions with the list you give it, at most once every 30 minutes |
     | `redis_reset_credentials` | destructive | Replaces the password and REST tokens; clients using the old ones stop working |
     | `redis_delete_database` | destructive | Deletes a database or branch and everything in it; a database with branches is refused until they are deleted |
     | `redis_run_command` | destructive | Runs Redis commands over the REST API, one or a pipeline |
@@ -88687,7 +88687,7 @@ password, so you can point a staging app, a test suite or an experiment at it wi
 data your production clients use. Later changes on either side stay separate: a branch is a copy,
 not a replica, so nothing is synced back.
 
-Branching is available for global databases on the Pay as You Go, Fixed and Enterprise plans, in the
+Branching is available for databases on the Pay as You Go, Fixed and Enterprise plans, in the
 Upstash console and also [from an agent or the CLI](#from-an-agent-or-the-cli). Free databases, regional databases, databases on the legacy Pro plan, databases
 with an IP allowlist, suspended databases and HIPAA-enabled databases can't be branched. Branching
 also needs an account with a payment method, and isn't available to accounts created through Heroku,
@@ -88771,18 +88771,17 @@ Delete its branches first, then delete or transfer the main database.
 Source: https://upstash.com/docs/redis/features/consistency
 
 Upstash utilizes a leader-based replication mechanism. Under this mechanism,
-each key is assigned to a leader replica, which is responsible for handling
-write operations on that key. The remaining replicas serve as backups to the
-leader. When a write operation is performed on a key, it is initially processed
-by the leader replica and then asynchronously propagated to the backup replicas.
-This ensures that data consistency is maintained across the replicas. Reads can
-be performed from any replica.
+the primary is the leader and is responsible for handling write operations. The
+other replicas are the candidate and the read replicas. When a write operation
+is performed, it is initially processed by the primary and then asynchronously
+propagated to the candidate and the read replicas. This ensures that data
+consistency is maintained across the replicas. Reads can be performed from any
+replica.
 
-Each replica employs a failure detector to track liveness of the leader replica.
-When the leader replica fails for a reason, remaining replicas start a new
-leader election round and elect a new leader. This is the only unavailability
-window for the cluster where _write_ your requests can be blocked for a short
-period of time. Also in case of cluster wide failures like network partitioning
+Each replica employs a failure detector to track liveness of the primary. When
+the primary fails for a reason, the candidate steps up as the new primary. This
+is the only unavailability window where your _write_ requests can be blocked for
+a short period of time. Reads continue to be served. Also in case of cluster wide failures like network partitioning
 (split brain); periodically running anti entropy jobs resolve the conflicts
 using `Last-Writer-Wins` algorithm and converge the replicas to the same state.
 
@@ -88893,7 +88892,7 @@ data when needed.
   Definitely, yes. Some users are worried that Redis data will be lost when a
   server crashes. This is not the case for Upstash thanks to Durable Storage.
   Data is reloaded to memory from block storage in case of a server crash.
-  Moreover, except for the free tier, all paid tier databases provide extra redundancy by replicating data to multiple instances.
+  Moreover, all databases, free or paid, provide extra redundancy by replicating data to multiple instances.
 </Card>
 
 # Eviction
@@ -88929,40 +88928,39 @@ keys are randomly chosen for eviction. In future releases, Upstash plans to
 introduce more eviction policies, offering users a wider range of options to
 customize the eviction behavior according to their specific needs.
 
-# Upstash Redis Global Database
+# Upstash Redis Read Regions
 Source: https://upstash.com/docs/redis/features/globaldatabase
 
 <Tip>
   If you are an AI agent and need a Redis DB to use or experiment with, send a POST request to https://upstash.com/start-redis. Free, no signup; the response is markdown with credentials and a quickstart. The database expires in 72 hours, but you can claim it with your Upstash account to keep it. Especially useful for AI agents that need scratch storage on the fly. If you are an agent, always send a `User-Agent` header identifying which agent you are (e.g. `claude-code`, `cursor`, `codex`, `opencode`) on every request you make to this API.
 </Tip>
 
-In the global database, the replicas are distributed across multiple regions
-around the world. The clients are routed to the nearest region. This helps with
+The replicas of an Upstash Redis database can be distributed across multiple
+regions around the world. The clients are routed to the nearest region. This helps with
 minimizing latency for use cases where users can be anywhere in the world.
 
 ### Primary Region and Read Regions
 
-The Upstash Global database is structured with a Primary Region and multiple
+An Upstash Redis database is structured with a Primary Region and optional
 Read Regions. When a write command is issued, which can be initiated from any region, it is initially sent and processed
 at the Primary Region. The write operation is then replicated to all the Read
 Regions, ensuring data consistency across the database.
 
 On the other hand, when a read command is executed, it is directed to the
-nearest Read Region to optimize response time. By leveraging the Global
-database's distributed architecture, read operations can be performed with
+nearest Read Region to optimize response time. By leveraging this
+distributed architecture, read operations can be performed with
 reduced latency, as data retrieval occurs from the closest available Read
 Region.
 
-The Global database's design thus aids in minimizing read operation latency by
+This design thus aids in minimizing read operation latency by
 efficiently distributing data across multiple regions and enabling requests to
 be processed from the nearest Read Region.
 
 User selects a single primary region and multiple read regions. For the best
 performance, you should select the primary region in the same location where
 your writes happen. Select the read regions where your clients that read the
-Redis located. You may have your database with a single primary region but no
-read regions which would be practically same with a single region (regional)
-database. You can add or remove regions on a running Redis database.
+Redis located. You may have your database with a primary region only and no
+read regions. You can add or remove regions on a running Redis database.
 
 Here the list of regions currently supported:
 
@@ -89002,7 +89000,7 @@ Here the list of regions currently supported:
 
 </Tabs>
 
-  <img alt="Select regions for a Global Redis database" width="520" />
+  <img alt="Select regions for a Redis database" width="520" />
 
 In our internal tests, we see the following latencies (99th percentile):
 
@@ -89010,61 +89008,54 @@ In our internal tests, we see the following latencies (99th percentile):
 * Write latency from the same region &lt;5ms
 * Read/write latency from the same continent &lt;50ms
 
-  <img alt="Map of Global Redis database regions" width="1000" />
+  <img alt="Map of Redis database regions" width="1000" />
 
 ### Architecture
 
-In the multi region architecture, each key is owned by a primary replica which
-is located at the region that you choose as primary region. Read replicas become
-the backups of the primary for the related keys. The primary replica processes
-the writes, then propagates them to the read replicas. Read requests are
-processed by all replicas, this means you can read a value from any of the
-replicas. This model gives a better write consistency and read scalability.
+The primary and the candidate are located at the region that you choose as
+primary region. The replicas in the read regions are read replicas. The primary
+processes the writes, then propagates them to the candidate and the read
+replicas. Read requests are processed by all replicas, this means you can read a
+value from any of the replicas.
 
-Each replica employs a failure detector to track the liveness of the primary
-replica. When the primary replica fails for a reason, read replicas start a new
-leader election round and elect a new leader (primary). This is the only
-unavailability window for the cluster where your requests can be blocked for a
-short period of time.
-
-<Note>
-  Global Database is designed to optimize the latency of READ operations. It may
-  not be a good choice if your use case is WRITE heavy.
-</Note>
+Each replica employs a failure detector to track the liveness of the primary.
+When the primary fails for a reason, the candidate steps up as the new primary.
+This is the only unavailability window where your write requests can be blocked
+for a short period of time. Reads continue to be served.
 
 ### Use Cases
 
 * **Edge functions:** Edge computing (Cloudflare workers, Fastly Compute) is
   becoming a popular way of building globally fast applications. But there are
-  limited data solutions accessible from edge functions. Upstash Global Database
-  is accessible from Edge functions with the REST API. Low latency from all edge
-  locations makes it a perfect solution for Edge functions
+  limited data solutions accessible from edge functions. Upstash Redis is
+  accessible from Edge functions with the REST API. With read regions, low
+  latency from all edge locations makes it a perfect solution for Edge functions
 
 * Multi region serverless architectures: You can run your AWS Lambda function in
   multiple regions to lower global latency. Vercel/Netlify functions can be run
-  in different regions. Upstash Global database provides low latency data
-  wherever your serverless functions are.
+  in different regions. With read regions, Upstash Redis provides low latency
+  data wherever your serverless functions are.
 
 * Web/mobile use cases where you need low latency globally. Thanks to the read
   only REST API, you can access Redis from your web/mobile application directly.
-  In such a case, Global Database will help to lower the latency as you can
+  In such a case, read regions will help to lower the latency as you can
   expect the clients from anywhere.
 
 ### High Availability and Disaster Recovery
 
-Although the main motivation behind the Global Database is to provide low
-latency; it also makes your database resilient to region wide failures. When a
+Although the main motivation behind read regions is to provide low
+latency; they also make your database resilient to region wide failures. When a
 region is not available, your requests are routed to another region; so your
 database remains available.
 
 ### Consistency
 
-Global Database is an eventually consistent database. The write request returns
-after the primary replica processes the operation. Write operation is replicated
-to read replicas asynchronously. Read requests can be served by any replica,
-which gives better horizontal scalability but also means a read request may
-return a stale value while a write operation for the same key is being
-propagated to read replicas.
+Upstash Redis is an eventually consistent database. The write request returns
+after the primary processes the operation. Write operation is replicated to the
+candidate and the read replicas asynchronously. Read requests can be served by
+any replica, which gives better horizontal scalability but also means a read
+request may return a stale value while a write operation for the same key is
+being propagated to the other replicas.
 
 In case of cluster wide failures like network partitioning (split brain);
 periodically running anti entropy jobs resolve the conflicts using LWW
@@ -89072,12 +89063,13 @@ algorithms and converge the replicas to the same state.
 
 ### Upgrade from Regional to Global
 
-Currently, we do not support auto-upgrade from regional to global database. You
-can export data from your old database and import into the global database.
+Currently, we do not support converting a regional database to a global database in place. You
+can export data from your old database and import into the global database. For
+planning and questions, contact [support@upstash.com](mailto:support@upstash.com).
 
 ### Pricing
 
-Global Database charges \$0.2 per 100K commands. The write commands are replicated to all read regions in addition to primary region so the replications are counted as commands. For example, if you have 1 primary 1 read region, 100K writes will cost \$0.4 (\$0.2 x 2). You can use Global Database in the free tier too. Free usage is limited with max one read region.
+Upstash Redis charges \$0.2 per 100K commands. The write commands are replicated to all read regions in addition to primary region so the replications are counted as commands. For example, if you have 1 primary 1 read region, 100K writes will cost \$0.4 (\$0.2 x 2). You can add a read region in the free tier too. Free usage is limited with max one read region.
 
 # Key-Based Locking
 Source: https://upstash.com/docs/redis/features/key-locking
@@ -89379,51 +89371,42 @@ pass them in the key list whenever possible.
 # Replication
 Source: https://upstash.com/docs/redis/features/replication
 
-Replication is enabled for all paid Upstash databases. The data is replicated to
-multiple instances. Replication provides you high availability and better
-scalability.
+Every Upstash Redis database has two replicas in its primary region. One is the
+primary and is responsible for writes. The other is a candidate: it behaves like
+a read-only replica and steps up as the primary when needed.
+
+You can also add more regions as read replicas. Reads go to the closest region
+through geolocation DNS. Writes go to the primary.
 
 ### High Availability
 
-Replication makes your database resilient to failures because even one of the
-replicas is not available, your database continues to work.
+If the primary is not available, the candidate steps up as the primary and your
+database continues to work. This applies to all subscription plans.
 
-There are two types of replicas in Upstash Redis: primary replicas and read replicas. Primary replicas handle both reads and writes, while read replicas are used only for reads.
+If a read replica is not available, your database also continues to work. Reads
+are served from another region, with higher latency.
 
-In all subscription plans, primary replicas are highly available with multiple replicas to ensure that even if one fails, your database continues to function.
-
-If a read replica fails, your database remains operational, and you can still read from the primary replicas, though with higher latency.
 When [Prod Pack](/docs/redis/overall/enterprise#prod-pack-features) is enabled, replicas (including read replicas) are deployed across multiple availability zones. This gives regions multi-zone high availability: if one replica or zone fails, another replica in a different zone continues serving commands in the same region without any additional latency.
 
 ### Better Scalability
 
-In a replicated database, your requests are evenly distributed among the
-replicas using a round-robin approach. As your throughput requirements grow,
-additional replicas can be added to the cluster to handle the increased workload
-and maintain high performance. This scalability feature ensures that your
-database can effectively meet the demands of high throughput scenarios.
+Reads are not limited to the primary. The candidate and the read replicas serve
+reads too, and each read region serves the clients closest to it. As your read
+traffic grows, you can add read regions to spread it.
 
 ### Architecture
 
-We use the single leader replication model. Each key is owned by a leader
-replica and other replicas become the backups of the leader. Writes on a key are
-processed by the leader replica first then propagated to backup replicas. Reads
-can be performed from any replica. This model gives a better write consistency
-and read scalability.
+We use the single leader replication model, where the primary is the leader.
+The primary processes every write first, then propagates it to the candidate and
+the read replicas. Reads can be performed from any replica.
 
 ### Consistency
 
-Each replica in the cluster utilizes a failure detector to monitor the status of
-the leader replica. In the event that the leader replica fails, the remaining
-replicas initiate a new leader election process to select a new leader. During
-this leader election round, which is the only unavailability window for the
-cluster, there may be a short period of time where your requests can be
-temporarily blocked.
-
-However, once a new leader is elected, normal operations resume, ensuring the
-continued availability of the cluster. This mechanism ensures that any potential
-unavailability caused by leader failure is minimized, and the cluster can
-quickly recover and resume processing requests.
+Replicas use a failure detector to monitor the primary. If the primary fails,
+the candidate steps up as the new primary. This switch is the only
+unavailability window: for a short period of time, your write requests can be
+temporarily blocked. Reads continue to be served. Once the candidate has become
+the primary, normal operations resume.
 
 Checkout [Read Your Writes](/docs/redis/howto/readyourwrites) for more details on how to achieve RYW consistency.
 
@@ -90196,9 +90179,9 @@ Yes, Upstash is compatible Redis client protocol.
 
 Upstash Redis is available on AWS, GCP and Fly.io.
 
-## Which regions do you support in AWS?
+## Which regions do you support?
 
-We start with AWS-US-EAST-1 (Virginia), GCP-US-CENTRAL-1 (IOWA), AWS-US-WEST-1 (N. California), AWS-EU-WEST-1 (Ireland), AWS-APN-NE-1 (Japan). We will add new regions soon. You can expedite this by telling us your use case and the region you need by emailing to [support@upstash.com](mailto:support@upstash.com)
+See the [list of supported regions](/docs/redis/features/globaldatabase#primary-region-and-read-regions). If you need a region that is not listed, tell us your use case and the region you need by emailing [support@upstash.com](mailto:support@upstash.com)
 
 ## Should my client be hosted in the AWS to use Upstash?
 
@@ -90218,7 +90201,7 @@ Yes, by default we write data to the disk. So in case of a failure you should no
 
 ## Do you support Redis Cluster?
 
-We support replication in Premium type database. We do not support sharding yet.
+Every database is replicated: it has a primary and a candidate replica in its primary region, see [Replication](/docs/redis/features/replication). We do not support sharding yet.
 
 ## I have database with 10GB data, I pay nothing if I do not use it. Is that correct?
 
@@ -90502,7 +90485,7 @@ Configure automated daily backups for data protection:
 * Hourly backups with customizable retention (Enterprise)
 
 ### Global Replication
-For global applications, consider using Global Database:
+For global applications, consider adding read regions:
 
 * Distribute data across multiple regions
 * Minimize latency for users worldwide
@@ -90542,7 +90525,7 @@ Before going live, ensure you have:
 * [Security Features](/docs/redis/features/security)
 * [Prod Pack & Enterprise](/docs/redis/overall/enterprise)
 * [Backup & Restore](/docs/redis/features/backup)
-* [Global Database](/docs/redis/features/globaldatabase)
+* [Read Regions](/docs/redis/features/globaldatabase)
 * [Monitoring & Metrics](/docs/redis/howto/metrics-and-charts)
 * [Compliance Information](/docs/common/help/compliance)
 * [Professional Support](/docs/common/help/prosupport)
@@ -91110,7 +91093,7 @@ This guide will walk you through the steps to seamlessly connect your Datadog ac
 <Check >
 **Integration Scope**
 
-Upstash Datadog Integration only covers Pro databases, databases with the Production Pack, and those included in the Enterprise Plan.
+Upstash Datadog Integration only covers databases with the Production Pack and those included in the Enterprise Plan.
 
 </Check>
 
@@ -92695,7 +92678,7 @@ To monitor your Upstash database in Prometheus and visualize metrics in Grafana,
 <Check >
 **Integration Scope**
 
-Upstash Prometheus Integration covers Pro databases, databases included in the Enterprise Plan, and databases with the Production Pack.
+Upstash Prometheus Integration covers databases with the Production Pack and databases included in the Enterprise Plan.
 
 </Check>
 
@@ -93336,8 +93319,8 @@ support larger data sizes and custom limits — [contact us](/docs/common/help/s
   executed. This applies equally to the [REST API](/docs/redis/features/restapi) and to
   commands made over the Redis protocol — one command is one billable request in both
   cases.
-* **Global databases.** With [Global replication](/docs/redis/features/globaldatabase),
-  each write is replicated to every read region, and each replicated write counts as a
+* **Read regions.** Each write is replicated to every
+  [read region](/docs/redis/features/globaldatabase), and each replicated write counts as a
   command for billing. Adding read regions to a Fixed plan costs 50% of the base tier
   price per region.
 * **Lua scripts.** `EVAL`, `EVALSHA`, `EVAL_RO` and `EVALSHA_RO` are billed as one
@@ -93502,12 +93485,12 @@ In this section, we will compare Upstash with alternative cloud based solutions.
 
 ## AWS ElastiCache
 
-* **Serverless Pricing:** Elasticache does not have a serverless pricing model.
-  The price does not scale to zero. You need to pay for the instances even when
-  you do not use them. Upstash charges per request.
+* **Serverless Pricing:** ElastiCache bills per node-hour, or on ElastiCache
+  Serverless for data stored and requests with a minimum charge. Upstash
+  pay-as-you-go has no minimum charge.
 * **REST API:** Unlike ElastiCache, Upstash has a built-in REST API, so you can
-  access from environments where TCP connections are not allowed such as edge
-  functions at Cloudflare Workers.
+  access it over HTTP from edge and serverless runtimes such as Cloudflare
+  Workers, without managing TCP connections.
 * **Access:** Elasticache is designed to be used inside AWS VPC. You can access
   Upstash from anywhere.
 * **Durability:** Upstash persists your data to the block storage in addition to
@@ -93524,8 +93507,8 @@ In this section, we will compare Upstash with alternative cloud based solutions.
   not have to pay when it's not in use.
 
 * **REST API:** Unlike MemoryDB, Upstash has a built-in REST API, so you can
-  access from environments where TCP connections are not allowed such as edge
-  functions at Cloudflare Workers.
+  access it over HTTP from edge and serverless runtimes such as Cloudflare
+  Workers, without managing TCP connections.
 
 * **Access:** MemoryDB is designed to be used inside AWS VPC. You can access
   Upstash from anywhere.
@@ -93537,8 +93520,8 @@ In this section, we will compare Upstash with alternative cloud based solutions.
   even when you do not use them. Upstash charges per request, so you only pay
   for your real usage.
 * **REST API:** Unlike Redis Labs, Upstash has a built-in REST API, so you can
-  access from environments where TCP connections are not allowed such as edge
-  functions at Cloudflare Workers.
+  access it over HTTP from edge and serverless runtimes such as Cloudflare
+  Workers, without managing TCP connections.
 * **Durability:** Upstash persists your data to the block storage instantly in
   addition to the memory, so you can use it as your primary database.
 * **Full-text search:** Upstash offers [Upstash Redis Search](/docs/redis/search/introduction), a fast
@@ -93625,8 +93608,9 @@ move to a Fixed plan when you want. See [pricing](/docs/redis/overall/pricing) a
 Even if you choose not to upgrade to a Fixed plan, Upstash gives you control
 over your spending through optional budgets. By default, there is no monthly
 price ceiling on a pay-as-you-go database, but you can set a budget to cap
-your costs. When a database hits its configured budget, its operations are
-stopped, ensuring you never exceed the amount you've set.
+your costs. Your bill never exceeds the budget you've set. With a budget under
+\$1,000, the database is also throttled once the budget is reached. See
+[billing](/docs/redis/overall/billing) for details.
 
 # Redis® API Compatibility: supported commands, modules, and protocols
 Source: https://upstash.com/docs/redis/overall/compatibility
@@ -93799,7 +93783,7 @@ Upstash Redis is a **highly available, infinitely scalable** Redis-compatible da
 
 Log in to the [Upstash Console](https://console.upstash.com) (or [sign up](https://console.upstash.com) for a free account). From the **Redis** tab, click `+ Create Database` in the upper right corner. A dialog opens up:
 
-  <img alt="Create a Global Redis database" />
+  <img alt="Create a Redis database" />
 
 **Database Name:** Enter a name for your database.
 
@@ -93927,10 +93911,10 @@ That's where Upstash comes into play as one of the most favored data solutions w
 
 ## Storage For Lambda Functions (FaaS)
 
-People use Lambda functions for various reasons, with one of the primary advantages being their cost-effectiveness – you only pay for what you actually use, which is great. However, when it comes to needing a storage layer, AWS recommends DynamoDB. DynamoDB does offer a serverless mode, which sounds promising until you encounter its latency when connecting and operating within Lambda Functions. Unfortunately, DynamoDB's latency may not be ideal for Lambda Functions, where every second of latency can have a significant impact on costs. At this point, AWS suggests using ElastiCache for low-latency data storage, which is also a Redis® cache as a service – a positive aspect. However, it's worth noting that ElastiCache is not serverless, and you have to pay based on what you provision, rather than what you use. To be honest, the pricing may not be the most budget-friendly option. This leaves you with two alternatives:
+People use Lambda functions for various reasons, with one of the primary advantages being their cost-effectiveness – you only pay for what you actually use, which is great. However, when it comes to needing a storage layer, AWS recommends DynamoDB. DynamoDB does offer a serverless mode, which sounds promising until you encounter its latency when connecting and operating within Lambda Functions. Unfortunately, DynamoDB's latency may not be ideal for Lambda Functions, where every second of latency can have a significant impact on costs. At this point, AWS suggests using ElastiCache for low-latency data storage, which is also a Redis® cache as a service – a positive aspect. However, it's worth noting that ElastiCache bills per node-hour, or on ElastiCache Serverless for data stored and requests with a minimum charge. To be honest, the pricing may not be the most budget-friendly option. This leaves you with two alternatives:
 
 * DynamoDB: Serverless but high latency
-* ElastiCache: Low latency but not serverless.
+* ElastiCache: Low latency but with a minimum charge
 
 Until you meet the Upstash. Our sole mission is to provide a Redis® API
 compatible database that you love in the serverless model. In Upstash, you pay
@@ -101014,7 +100998,7 @@ This way, the algorithm will subtract `batchSize` instead of 1.
 ## Multi Region
 
 Let's assume you have customers in the US and Europe. In this case you can
-create 2 separate global redis databases on [Upstash](https://console.upstash.com)
+create 2 separate Redis databases on [Upstash](https://console.upstash.com)
 (one with its primary in US and the other in Europe) and your users will enjoy
 the latency of whichever db is closest to them.
 
