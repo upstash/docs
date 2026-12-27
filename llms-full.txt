@@ -24024,9 +24024,9 @@ There are three common strategies to handle duplicate deliveries:
 
 Because duplicate deliveries can occur, you can use an idempotency key to ensure that the an operation is executed only once.
 
-Each QStash message includes a unique `Upstash-Message-Id` header, which you can use for this purpose.
+Each QStash message includes a unique `Upstash-Message-Id` header that stays the same across retries, which you can use for this purpose.
 
-For example, if your handler updates a database record, you can store the `Upstash-Message-Id` in the database along with the record. Before processing a message, you can check if the `Upstash-Message-Id` has already been processed. If it has, you can skip processing the message again.
+For example, if your handler updates a database record, you can store the `Upstash-Message-Id` in the same database transaction as the record (or forward it as an idempotency key to an external API). Before processing a message, you can check if the `Upstash-Message-Id` has already been processed. If it has, you can skip processing the message again.
 
 An example implementation using Redis is shown below:
 
@@ -24037,17 +24037,37 @@ const redis = Redis.fromEnv();
 
 export async function GET(request: Request): Promise<Response> {
   const messageId = request.headers.get("Upstash-Message-Id");
+  const key = `processed:${messageId}`;
+  const lockValue = `in-progress:${crypto.randomUUID()}`;
 
-  const isNew = await redis.set(`processed:${messageId}`, "true", {
+  // Set longer than the handler can run, shorter than the retry window.
+  const claimed = await redis.set(key, lockValue, {
     nx: true,
-    ex: 60 * 60 * 24,
+    ex: 300,
   });
 
-  if (!isNew) {
-    return Response.json({ message: "Message already processed" }, { status: 200 });
+  if (!claimed) {
+    const state = await redis.get(key);
+    if (state === "done") {
+      return Response.json({ message: "Message already processed" }, { status: 200 });
+    }
+    // Another delivery is running, crashed, or the lock expired between SET and GET; let QStash retry.
+    return Response.json({ message: "Message in progress" }, { status: 409 });
   }
 
-  // critical business logic here
+  try {
+    // critical business logic here
+  } catch (error) {
+    // Atomically release only our own in-progress lock so a delayed failure cannot delete a newer lock or "done".
+    await redis.eval(
+      'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
+      [key],
+      [lockValue],
+    );
+    throw error;
+  }
+
+  await redis.set(key, "done", { ex: 60 * 60 * 24 });
 
   return Response.json({ message: "Message processed" }, { status: 200 });
 }
