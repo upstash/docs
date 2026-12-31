@@ -37,7 +37,13 @@ export const POST = async (req: Request) => {
 }
 ```
 
-Note that the URL needs to be publicly available for QStash to call, either as a deployed project or by [developing with QStash locally](/qstash/howto/local-tunnel).
+In production, the URL needs to be publicly available for QStash to call. During development, set `QSTASH_DEV=true` and the SDK runs a local QStash server that can call `localhost`, with no account or token needed:
+
+```bash .env.local
+QSTASH_DEV=true
+```
+
+To start the server yourself, run `npx @upstash/qstash-cli dev`. See [Local Development](/qstash/howto/local-development) for all options.
 
 Because QStash calls our image processing task, we get automatic retries whenever the API throws an error. These retries make our function very reliable. We also let the user know immediately that their image has been successfully queued.
 
@@ -79,8 +85,8 @@ Just like that, we set up a reliable and asynchronous image processing system in
 
 ## Example project
 
-- Create an Upstash account and get your [QStash token](/qstash/overall/getstarted#get-your-qstash-token)
 - Node.js installed
+- To deploy: an Upstash account and your [QStash token](/qstash/overall/getstarted#get-your-qstash-token). You don't need them for local development.
 
 <Steps>
   <Step titleSize="h3"  title="Create Next.js app and install QStash">
@@ -93,6 +99,13 @@ Just like that, we set up a reliable and asynchronous image processing system in
   ```bash
   npm install @upstash/qstash
   ```
+
+  Turn on the local QStash development server, so you can follow along without a token:
+
+  ```bash .env.local
+  QSTASH_DEV=true
+  ```
+
   ```bash
   npm run dev
   ```
@@ -130,7 +143,7 @@ export default function Home() {
   We can use QStash to start a background job by calling the `publishJSON` method.
   In this example, we're using Next.js server actions, but you can also use route handlers.
 
-Since we don't have our public API endpoint yet, we can use [Request Catcher](https://requestcatcher.com/) to test the background job.
+Since we don't have our own API endpoint yet, we can use [Request Catcher](https://requestcatcher.com/) to test the background job.
 This will eventually be replaced with our own API endpoint.
 
 ```ts src/app/actions.ts
@@ -138,7 +151,7 @@ This will eventually be replaced with our own API endpoint.
 import { Client } from "@upstash/qstash"
 
 const qstashClient = new Client({
-  // Add your token to a .env file
+  // Not needed while QSTASH_DEV=true
   token: process.env.QSTASH_TOKEN!,
 })
 
@@ -183,7 +196,7 @@ To test the background job, click the button and check the Request Catcher for t
       <img src="/img/qstash/reqcatcher.png" alt="Request Catcher response for a QStash message" />
     </Frame>
 
-    You can also head over to [Upstash Console](https://console.upstash.com/qstash) and go to the
+    You can also head over to [Upstash Console](https://console.upstash.com/qstash), enable local mode and go to the
     `Logs` tab where you can see your message activities.
 
     <Frame>
@@ -219,14 +232,35 @@ export async function POST(request: Request) {
 
 Now let's update our `startBackgroundJob` function to use our new endpoint.
 
-There's 1 problem: our endpoint is not public. We need to make it public so that QStash can call it.
-We have 2 options:
+The local development server runs on your machine, so it can call `localhost` directly:
 
-1. Deploy our application to a platform like Vercel and use the public URL.
-2. Create a [local tunnel](/qstash/howto/local-tunnel) to test the endpoint locally.
+```ts src/app/actions.ts
+"use server"
+import { Client } from "@upstash/qstash"
 
-For the purpose, of this tutorial, I'll deploy the application to Vercel, but
-feel free to use a local tunnel if you prefer.
+const qstashClient = new Client({
+  token: process.env.QSTASH_TOKEN!,
+})
+
+export async function startBackgroundJob() {
+  await qstashClient.publishJSON({
+    url: "http://localhost:3000/api/long-task",
+    body: {
+      hello: "world",
+    },
+  })
+}
+```
+
+Click the button again, and QStash calls your endpoint. See [Local Development](/qstash/howto/local-development)
+for more options, such as running the server yourself with `npx @upstash/qstash-cli dev`.
+
+  </Step>
+
+  <Step titleSize="h3"  title="Deploy">
+In production, QStash needs a public URL to call. Deploy the application to a platform like Vercel, and set
+`QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` from the
+[Upstash Console](https://console.upstash.com/qstash) in its environment variables. Don't set `QSTASH_DEV` there.
 
   <Accordion title="Deploying to Vercel">
     There are many ways to [deploy to Vercel](https://vercel.com/docs/deployments/overview), but
@@ -244,7 +278,7 @@ feel free to use a local tunnel if you prefer.
 
   </Accordion>
 
-Now that we have a public URL, we can update the URL.
+Now that we have a public URL, replace the `localhost` URL with it and deploy again.
 
 ```ts src/app/actions.ts
 "use server"
@@ -274,8 +308,8 @@ And voila! You've created a Next.js app that calls a long-running background job
   API. This means that anyone can call your endpoint. Make sure to add security measures to your endpoint
   to ensure that QStash is the sender of the request.
 
-Luckily, our SDK provides a way to verify the sender of the request. Make sure to get your signing keys
-from the QStash console and add them to your environment variables. The `verifySignatureAppRouter` will try to
+Luckily, our SDK provides a way to verify the sender of the request. In local development, `QSTASH_DEV=true` takes care of
+the signing keys. In production, get them from the QStash console and add them to your environment variables. The `verifySignatureAppRouter` will try to
 load `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` from the environment. If one of them is missing,
 an error is thrown.
 
