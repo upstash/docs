@@ -42,6 +42,7 @@ Every option is optional. Behaviour and defaults are on [Writing](/blob/bucket/w
 | `size` | `number` | The exact length in bytes, for a stream whose size is not otherwise known. |
 | `allowOverwrite` | `boolean` | `false` refuses the write if something is already at the path. See [Conditional writes](/blob/bucket/writing#conditional-writes). |
 | `ifUnchanged` | `string` | An etag. The write fails with `conflict` if the object changed since you read it. |
+| `sha256` | `string \| ArrayBuffer \| Uint8Array` | The body's SHA-256, as 64 hex characters or the 32 bytes. A body that does not match is refused with `checksum_mismatch`. See [Checksums](/blob/bucket/writing#checksums). |
 | `multipart` | `boolean \| Size` | Where a body stops being one PUT. See [Large bodies](/blob/bucket/writing#large-bodies). |
 
 The result is a [`CompletedBlob`](#records):
@@ -98,7 +99,24 @@ await bucket.put("export.csv", stream, { maxSize: "10mb" })
 await bucket.put("export.csv", stream, { size: 5000 })
 ```
 
-A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/blob/bucket/writing#streams-and-unknown-lengths).
+A `ReadableStream` with neither throws `length_required`. Why is on [Streams and unknown lengths](/blob/bucket/writing#streams-and-unknown-lengths). One that ends short of `size`, or runs past it, throws `invalid_input` and nothing is stored. The stream has to end: `put` reads it to its end to know nothing follows the declared bytes, so a stream you write yourself must be closed without waiting for `put` to return.
+
+On Cloudflare Workers a request body goes straight through the same way, without being buffered. Pass the `Request` itself, or its body with the length it declared:
+
+```ts src/index.ts
+import { Bucket } from "@upstash/blob"
+
+export default {
+  async fetch(request: Request, env: { UPSTASH_BLOB_TOKEN: string }) {
+    const bucket = new Bucket({ token: env.UPSTASH_BLOB_TOKEN })
+    const size = Number(request.headers.get("content-length"))
+    if (!request.body || !size) return new Response("send a body with a content-length", { status: 411 })
+
+    const blob = await bucket.put("uploads/latest.bin", request.body, { size, maxSize: "100mb" })
+    return Response.json({ size: blob.size })
+  },
+}
+```
 
 ---
 
@@ -206,7 +224,7 @@ Defaults and lifetimes are on [Signed upload URLs](/blob/bucket/writing#signed-u
 ## get
 
 ```ts
-get(path: string): Promise<BlobDownload>
+get(path: string, options?: GetOptions): Promise<BlobDownload>
 ```
 
 ```ts
@@ -227,6 +245,22 @@ const buffer = await new Response((await bucket.get("img/1.png")).body).arrayBuf
 ```
 
 A missing object throws `not_found`. See [get](/blob/bucket/reading#get).
+
+```ts
+const part = await bucket.get("videos/intro.mp4", { range: request.headers.get("range") })
+part.range  // { offset: 0, length: 1024 } when storage answered with part of the object
+part.size   // the whole object
+```
+
+| `GetOptions` | Type | Description |
+| --- | --- | --- |
+| `range` | `{ offset: number; length?: number } \| { suffix: number } \| string \| null` | Bytes from `offset`, the last `suffix` bytes, or a `Range` header value. |
+| `ifNoneMatch` | `string \| null` | Throws `not_modified` when an etag matches. |
+| `ifModifiedSince` | `Date \| null` | Throws `not_modified` when unchanged since. |
+| `ifMatch` | `string \| null` | Throws `conflict` when no etag matches. |
+| `ifUnmodifiedSince` | `Date \| null` | Throws `conflict` when changed since. |
+
+`range_not_satisfiable` is thrown for a range that starts at or past the end. Behaviour and edge cases are on [Part of an object, or only if it changed](/blob/bucket/reading#part-of-an-object-or-only-if-it-changed), with a route that serves 206, 304 and 416.
 
 ---
 
@@ -400,7 +434,7 @@ Four record types come back from the SDK. They nest. What each field means is on
 | `BlobObject` | `path`, `url?`, `versionedUrl?`, `size`, `etag`, `uploadedAt` | `list()`, `copy()`, `move()`, `updateJson()` |
 | `CompletedBlob` | `BlobObject` plus `contentType` | `put()`, `onUploadComplete`, a finished browser upload |
 | `BlobInfo` | `BlobObject` plus `contentType` and `metadata` | `info()` |
-| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` | `get()` |
+| `BlobDownload` | `BlobInfo` plus `body: ReadableStream<Uint8Array>` and `range?: { offset: number; length: number }` | `get()` |
 
 | Field | Type |
 | --- | --- |
